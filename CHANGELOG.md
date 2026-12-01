@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.2](https://github.com/bitfocus/expressions/compare/v1.1.1...v1.1.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** update jsonpath-plus to v11 ([5d73f61](https://github.com/bitfocus/expressions/commit/5d73f61422ad534908adefb6d42ce22c54fc9a5b))
+
 ## [1.1.1](https://github.com/bitfocus/expressions/compare/v1.1.0...v1.1.1) (2026-09-09)
 
 
