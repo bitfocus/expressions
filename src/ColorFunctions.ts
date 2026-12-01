@@ -5,18 +5,14 @@
 // `extend()` would leak the `names` parser into every consumer's colord too - eg Companion's own
 // colord would start accepting CSS colour keywords where it deliberately doesn't. Keep these on the
 // alias; a bare 'colord' import here re-pollutes the global.
-import { colord, extend, type AnyColor, type Colord, type Plugin } from 'colord-for-expressions'
+import { colord, extend, type AnyColor, type Colord } from 'colord-for-expressions'
 import labPlugin from 'colord-for-expressions/plugins/lab'
 import mixPlugin from 'colord-for-expressions/plugins/mix'
 import namesPlugin from 'colord-for-expressions/plugins/names'
 
 // `names` adds the CSS colour keywords ('red', 'rebeccapurple'), and `mix` backs colorMix() - which
 // interpolates in CIE Lab, so `lab` has to be loaded too even though no Lab function is exposed here.
-//
-// The casts work around colord's typings: its plugins are declared in CommonJS-format `.d.ts` files, so
-// under node16 resolution TypeScript types each default import as the whole module namespace, even
-// though the ESM build that actually gets loaded default-exports the plugin itself.
-extend([namesPlugin, mixPlugin, labPlugin] as unknown as Plugin[])
+extend([namesPlugin, mixPlugin, labPlugin])
 
 /**
  * Parse one channel of a colour model. Values may be plain numbers on the model's own scale

@@ -1,6 +1,4 @@
-/// <reference types="vitest/config" />
-// eslint-disable-next-line n/no-extraneous-import
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
 	test: {
