@@ -362,6 +362,15 @@ describe('shared nested structures', () => {
 	})
 })
 
+describe('deeply nested values do not overflow the native stack', () => {
+	it('walking a deep single-child chain completes instead of throwing a RangeError', () => {
+		// 20000-deep nesting is only ~20200 operations (under the default budget), but a recursive walk of
+		// the result would throw "Maximum call stack size exceeded" first. The iterative walk completes.
+		const result = run('let a = 0; for (let i = 0; i < 20000; i++) { a = [a] }; a')
+		expect(Array.isArray(result)).toBe(true)
+	})
+})
+
 describe('circular references', () => {
 	it('blocks assigning an object into itself', () => {
 		expect(() => run('let o = {}; o.self = o')).toThrow(/circular reference/)
@@ -374,5 +383,29 @@ describe('circular references', () => {
 
 	it('allows sharing without a cycle', () => {
 		expect(run('let c = { x: 1 }; let o = {}; o.a = c; o.b = c; o')).toEqual({ a: { x: 1 }, b: { x: 1 } })
+	})
+})
+
+describe('fetching a large variable repeatedly is charged', () => {
+	const OPS = /maximum number of operations/
+	const big = Array.from({ length: 5000 }, (_, i) => i)
+	const withBig = (expr: string, maxOperations?: number): any =>
+		ResolveExpression(ParseExpression(expr), {
+			unknownVariableValue: '$NA',
+			getVariableValue: () => big,
+			parseVariables: null,
+			...(maxOperations === undefined ? {} : { maxOperations }),
+		})
+
+	it('getVariable() cloning a large value in a loop runs out of budget', () => {
+		expect(() => withBig('let a = 0; for (let i = 0; i < 50000; i++) { a = getVariable("my", "big") }; 0')).toThrow(OPS)
+	})
+
+	it('$() cloning a large value in a loop runs out of budget', () => {
+		expect(() => withBig('let a = 0; for (let i = 0; i < 50000; i++) { a = $(my:big) }; 0')).toThrow(OPS)
+	})
+
+	it('a single fetch of a moderate value is fine', () => {
+		expect(withBig('length($(my:big))')).toBe(5000)
 	})
 })

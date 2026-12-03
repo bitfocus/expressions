@@ -165,6 +165,42 @@ describe('expression sandbox', () => {
 			expect(() => evaluate('a = []; a[10]++')).toThrow(/beyond the end/)
 		})
 
+		describe('a computed key is coerced to a string once, so a shifting toString cannot bypass the guards', () => {
+			// `toString` returns 'x' for its first `at - 1` calls and `name` after that. The counter is declared
+			// outside the closure, so it persists between calls.
+			const shifting = (name: string, at: number) => `() => { n = n + 1; return n < ${at} ? 'x' : '${name}' }`
+
+			it.each([2, 3, 4])('object key shifting on call %i cannot read constructor', (at) => {
+				const v = evaluate(`let n = 0; let o = { x: 1 }; o[{ toString: ${shifting('constructor', at)} }]`)
+				expect(v === 1 || v === undefined).toBe(true)
+			})
+
+			it.each([2, 3, 4])('closure key shifting on call %i cannot read constructor', (at) => {
+				const v = evaluate(
+					`let n = 0; let o = { x: 1 }; let f = () => 0; f.toString = ${shifting('constructor', at)}; o[f]`
+				)
+				expect(v === 1 || v === undefined).toBe(true)
+			})
+
+			it.each([2, 3, 4])('object literal key shifting on call %i cannot set __proto__', (at) => {
+				const result = evaluate(
+					`let n = 0; let k = { toString: ${shifting('__proto__', at)} }; ({ [k]: { injected: 1 } })`
+				)
+				expect(Object.getPrototypeOf(result)).toBe(Object.prototype)
+			})
+
+			it.each([2, 3, 4])('array index shifting on call %i cannot leave a gap', (at) => {
+				const result = evaluate(
+					`let n = 0; let a = [1]; let k = { toString: () => { n = n + 1; return n < ${at} ? '0' : '4294967294' } }; a[k] = 9; a`
+				)
+				expect(result).toEqual([9])
+			})
+
+			it('a key that is always banned is rejected', () => {
+				expect(() => evaluate('o = { x: 1 }; k = { toString: () => "constructor" }; o[k]')).toThrow(/not allowed/)
+			})
+		})
+
 		it('object property writes are unaffected (objects are key/value maps)', () => {
 			expect(evaluate('a = {}; a.foo = 1; a.foo')).toBe(1)
 			expect(evaluate("a = {}; a['x'] = 2; a")).toEqual({ x: 2 })

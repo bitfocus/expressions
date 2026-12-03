@@ -194,30 +194,39 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 		checkOperations()
 	}
 
+	// Charge for walking every nested element of `value`, as a full traversal (jsonstringify, String(), ...)
+	// would. Shared subtrees are charged each time they are reached, and a cycle runs out of budget.
+	// Returns true if `target` is inside. Iterative (explicit stack) so a deeply nested value exhausts the
+	// operation budget rather than the native call stack.
+	const chargeWalk = (value: any, target?: object): boolean => {
+		if (value === null || typeof value !== 'object') return false
+		const stack: object[] = [value]
+		while (stack.length > 0) {
+			const node = stack.pop() as any
+			if (node === target) return true
+			const children: any[] = Array.isArray(node) ? node : Object.values(node)
+			chargeElements(children.length)
+			for (const child of children) {
+				if (child !== null && typeof child === 'object') stack.push(child)
+			}
+		}
+		return false
+	}
+
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
 	const functions = Object.assign(Object.create(null), createExpressionFunctions(options.defaultTimezone), {
-		// Cloned like `$(...)`, so an expression can't mutate the host's stored value
-		getVariable: (variableIdOrLabel: string, name?: string) =>
-			structuredClone(options.getVariableValue(variableIdOrLabel, name)),
+		// Cloned like `$(...)`, so an expression can't mutate the host's stored value. Charge for walking it
+		// first, so repeatedly fetching a large host value in a loop can't clone unbounded data for free.
+		getVariable: (variableIdOrLabel: string, name?: string) => {
+			const value = options.getVariableValue(variableIdOrLabel, name)
+			chargeWalk(value)
+			return structuredClone(value)
+		},
 		parseVariables: options.parseVariables || generateUnsupportedFallback('parseVariables'),
 		blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
 		oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
 	})
-
-	// Charge for walking every nested element of `value`, as a full traversal (jsonstringify, String(), ...)
-	// would. Shared subtrees are charged each time they are reached, and a cycle runs out of budget.
-	// Returns true if `target` is inside.
-	const chargeWalk = (value: any, target?: object): boolean => {
-		if (value === null || typeof value !== 'object') return false
-		if (value === target) return true
-		const children: any[] = Array.isArray(value) ? value : Object.values(value)
-		chargeElements(children.length)
-		for (const child of children) {
-			if (child !== null && typeof child === 'object' && chargeWalk(child, target)) return true
-		}
-		return false
-	}
 
 	// Expand a spread argument into its items, charging each copied item against the budget
 	const spreadMetered = (value: any): any[] => {
@@ -234,8 +243,11 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	const resolveMemberProperty = (node: any, env: Environment): any => {
 		if (!node.computed && node.property.type === 'Identifier') return node.property.name
 		const property = evalNode(node.property, env)
-		chargeWalk(property) // coerced to a string key
-		return property
+		chargeWalk(property)
+		// Coerce to a string key once here, so the banned-property guard, the enumerability check and the
+		// actual access all see the same key. A key (object or closure) whose `toString` returns a different
+		// value on each call could otherwise pass the guards as `'x'` but read/write `constructor` or a gap index.
+		return String(property)
 	}
 
 	// Build a closure (arrow function) value: a real JS function so it can also be passed to builtins.
@@ -512,6 +524,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'CompanionVariable': {
 				if (node.name === undefined) throw new Error('Missing variable identifier')
 				const value = options.getVariableValue(node.name)
+				chargeWalk(value) // charge before cloning, so a large value fetched in a loop isn't free
 				return structuredClone(value)
 			}
 
@@ -607,8 +620,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					// Non-computed identifier keys (`{ a: 1 }`, `{ a }`) are literal property names, not variable lookups
 					let key
 					if (prop.computed) {
-						key = evalNode(prop.key, env)
-						chargeWalk(key)
+						const rawKey = evalNode(prop.key, env)
+						chargeWalk(rawKey)
+						key = String(rawKey) // once, so the guard below and the write see the same key
 					} else if (prop.key.type === 'Identifier') {
 						key = prop.key.name
 					} else {
