@@ -304,30 +304,75 @@ describe('spread elements are charged against the operation budget', () => {
 		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayFlat([a, a]) }; 0')).toThrow(OPS)
 	})
 
-	it('charges 1 operation per 100 copied elements, accumulating across spreads', () => {
-		// 100 elements fit in a budget of 1, 101 do not
+	it('charges 1 operation per 100 elements, accumulating across spreads', () => {
 		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
-		expect(runWithOptions(`length([...${hundred}])`, { maxOperations: 1 })).toBe(100)
-		expect(() => runWithOptions(`length([...${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
-		expect(() => runWithOptions(`length([...${hundred}, ...[1]])`, { maxOperations: 0 })).toThrow(OPS)
+		expect(runWithOptions(`let b = [...${hundred}]; 0`, { maxOperations: 1 })).toBe(0)
+		expect(() => runWithOptions(`let b = [...${hundred}]; 0`, { maxOperations: 0 })).toThrow(OPS)
+		expect(() => runWithOptions(`let b = [...${hundred}, ...[1]]; 0`, { maxOperations: 0 })).toThrow(OPS)
 		// Small spreads add up instead of each costing a whole operation
 		expect(runWithOptions('[...[1, 2], ...[3]]', { maxOperations: 0 })).toEqual([1, 2, 3])
 		expect(runWithOptions('max(...[1, 2, 3])', { maxOperations: 0 })).toBe(3)
 		expect(runWithOptions('({ ...{ a: 1 }, ...{ b: 2 } })', { maxOperations: 0 })).toEqual({ a: 1, b: 2 })
-		expect(runWithOptions('arrayConcat([1, 2], 3)', { maxOperations: 0 })).toEqual([1, 2, 3])
-		expect(runWithOptions('arrayFlat([[1, 2], 3])', { maxOperations: 0 })).toEqual([1, 2, 3])
 	})
 
-	it('charges object spread and the array-growing builtins', () => {
+	it('charges object spread by key count', () => {
 		const hundredKeys = '{' + Array.from({ length: 100 }, (_, i) => `k${i}: ${i}`).join(',') + '}'
-		expect(() => runWithOptions(`({ ...${hundredKeys} })`, { maxOperations: 0 })).toThrow(OPS)
-		expect(runWithOptions(`length({ ...${hundredKeys} })`, { maxOperations: 1 })).toBe(100)
+		expect(runWithOptions(`let o = { ...${hundredKeys} }; 0`, { maxOperations: 1 })).toBe(0)
+		expect(() => runWithOptions(`let o = { ...${hundredKeys} }; 0`, { maxOperations: 0 })).toThrow(OPS)
+	})
+
+	it('charges builtins for walking their arguments', () => {
 		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
-		expect(() => runWithOptions(`arrayConcat(${hundred})`, { maxOperations: 0 })).toThrow(OPS)
-		expect(() => runWithOptions(`arrayFlat([${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
+		expect(runWithOptions(`length(${hundred})`, { maxOperations: 1 })).toBe(100)
+		expect(() => runWithOptions(`length(${hundred})`, { maxOperations: 0 })).toThrow(OPS)
+		expect(() => runWithOptions(`length([${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
 	})
 
 	it('still allows building a moderately sized array by appending in a loop', () => {
 		expect(run('let out = []; for (let i = 0; i < 1000; i++) { out = [...out, i] }; length(out)')).toBe(1000)
+	})
+})
+
+describe('shared nested structures', () => {
+	const OPS = /maximum number of operations/
+	// `a` holds the previous `a` twice: cheap to build, but 2^40 nodes to walk
+	const DAG = 'let a = [1]; for (let i = 0; i < 40; i++) { a = [a, a] };'
+
+	it('building one is fine', () => {
+		expect(run(`${DAG} 0`)).toBe(0)
+	})
+
+	it.each([
+		['jsonstringify', 'jsonstringify(a)'],
+		['jsonpath', "jsonpath(a, '$..*')"],
+		['join', 'join(a)'],
+		['template literal', '`${a}`'],
+		['arithmetic', 'a + 1'],
+		['comparison', "a == 'x'"],
+		['member key', 'let o = {}; o[a]'],
+		['computed object key', '({ [a]: 1 })'],
+		['update', 'let b = a; b++'],
+		['returning it', 'a'],
+	])('walking it via %s runs out of budget', (_name, expr) => {
+		expect(() => run(`${DAG} ${expr}`)).toThrow(OPS)
+	})
+
+	it('identity comparison does not walk it', () => {
+		expect(run(`${DAG} a === a`)).toBe(true)
+	})
+})
+
+describe('circular references', () => {
+	it('blocks assigning an object into itself', () => {
+		expect(() => run('let o = {}; o.self = o')).toThrow(/circular reference/)
+		expect(() => run('let a = []; a[0] = a')).toThrow(/circular reference/)
+	})
+
+	it('blocks indirect cycles', () => {
+		expect(() => run('let a = {}; let b = { a }; a.b = b')).toThrow(/circular reference/)
+	})
+
+	it('allows sharing without a cycle', () => {
+		expect(run('let c = { x: 1 }; let o = {}; o.a = c; o.b = c; o')).toEqual({ a: { x: 1 }, b: { x: 1 } })
 	})
 })

@@ -24,8 +24,8 @@ export const BANNED_PROPS = new Set([
 // checks can pass a much lower limit.
 export const DEFAULT_MAX_OPERATIONS = 50_000
 export const DEFAULT_MAX_CALL_DEPTH = 250
-// Every N elements copied by a spread, `arrayConcat` or `arrayFlat` count as one operation, so a doubling loop
-// can't allocate unbounded memory. 100 is a rough pick: about the CPU cost of a loop iteration, and allows ~3k
+// Every N elements copied by a spread, or walked when a builtin/coercion traverses a value, count as one
+// operation. Stops doubling loops allocating unbounded memory, and `a = [a, a]` loops costing 2^n to walk. 100 is a rough pick: about the CPU cost of a loop iteration, and allows ~3k
 // element arrays to be built by appending in a loop at the default budget.
 const ELEMENTS_PER_OPERATION = 100
 
@@ -63,7 +63,7 @@ export interface ResolveExpressionOptions {
 
 	/**
 	 * Maximum number of loop iterations + function calls before aborting (default DEFAULT_MAX_OPERATIONS).
-	 * Every 100 elements copied by a spread, `arrayConcat` or `arrayFlat` also count as one operation.
+	 * Every 100 elements copied by a spread, or walked when a builtin or coercion reads a nested value, also count as one operation.
 	 */
 	maxOperations?: number
 	/** Maximum closure call-stack depth before aborting (default DEFAULT_MAX_CALL_DEPTH) */
@@ -186,48 +186,43 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 		operations++
 		checkOperations()
 	}
-	// Charge `count` element copies. Called before the copy is made, so an over-budget copy never allocates.
-	const chargeCopiedElements = (count: number) => {
+	// Charge `count` elements. Called before the work is done, so over-budget work never starts.
+	const chargeElements = (count: number) => {
 		pendingCopiedElements += count
 		operations += Math.floor(pendingCopiedElements / ELEMENTS_PER_OPERATION)
 		pendingCopiedElements %= ELEMENTS_PER_OPERATION
 		checkOperations()
 	}
 
-	const builtins = createExpressionFunctions(options.defaultTimezone)
-
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
-	const functions = Object.assign(Object.create(null), builtins, {
+	const functions = Object.assign(Object.create(null), createExpressionFunctions(options.defaultTimezone), {
 		// Cloned like `$(...)`, so an expression can't mutate the host's stored value
 		getVariable: (variableIdOrLabel: string, name?: string) =>
 			structuredClone(options.getVariableValue(variableIdOrLabel, name)),
 		parseVariables: options.parseVariables || generateUnsupportedFallback('parseVariables'),
 		blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
 		oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
-
-		// These can produce an array larger than any of their inputs (`a = arrayConcat(a, a)` doubles),
-		// so they are metered like a spread. Other array builtins never outgrow their input.
-		arrayConcat: (...arrs: any[]) => {
-			let total = 0
-			for (const arr of arrs) total += Array.isArray(arr) ? arr.length : 1
-			chargeCopiedElements(total)
-			return builtins.arrayConcat(...arrs)
-		},
-		arrayFlat: (arr: any) => {
-			if (Array.isArray(arr)) {
-				let total = 0
-				for (const item of arr) total += Array.isArray(item) ? item.length : 1
-				chargeCopiedElements(total)
-			}
-			return builtins.arrayFlat(arr)
-		},
 	})
+
+	// Charge for walking every nested element of `value`, as a full traversal (jsonstringify, String(), ...)
+	// would. Shared subtrees are charged each time they are reached, and a cycle runs out of budget.
+	// Returns true if `target` is inside.
+	const chargeWalk = (value: any, target?: object): boolean => {
+		if (value === null || typeof value !== 'object') return false
+		if (value === target) return true
+		const children: any[] = Array.isArray(value) ? value : Object.values(value)
+		chargeElements(children.length)
+		for (const child of children) {
+			if (child !== null && typeof child === 'object' && chargeWalk(child, target)) return true
+		}
+		return false
+	}
 
 	// Expand a spread argument into its items, charging each copied item against the budget
 	const spreadMetered = (value: any): any[] => {
 		const items = spreadIterable(value)
-		chargeCopiedElements(items.length)
+		chargeElements(items.length)
 		return items
 	}
 
@@ -237,9 +232,10 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	// Resolve the property name of a MemberExpression, honouring `computed`.
 	// For non-computed access (`a.b`) the property is an Identifier name, not a value to evaluate.
 	const resolveMemberProperty = (node: any, env: Environment): any => {
-		if (node.computed) return evalNode(node.property, env)
-		if (node.property.type === 'Identifier') return node.property.name
-		return evalNode(node.property, env)
+		if (!node.computed && node.property.type === 'Identifier') return node.property.name
+		const property = evalNode(node.property, env)
+		chargeWalk(property) // coerced to a string key
+		return property
 	}
 
 	// Build a closure (arrow function) value: a real JS function so it can also be passed to builtins.
@@ -405,6 +401,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				if (!node.prefix) throw new Error('Unexpected Unary non-prefix')
 
 				const arg = evalNode(node.argument, env)
+				if (node.operator !== '!') chargeWalk(arg)
 
 				switch (node.operator) {
 					case '-':
@@ -423,6 +420,10 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'BinaryExpression': {
 				const left = evalNode(node.left, env)
 				const right = evalNode(node.right, env)
+				if (node.operator !== '===' && node.operator !== '!==') {
+					chargeWalk(left)
+					chargeWalk(right)
+				}
 				switch (node.operator) {
 					case '+':
 						return applyAddition(left, right, options.stringConcatenation)
@@ -501,6 +502,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const scoped = env.has(name) ? env.get(name) : undefined
 				const fn = typeof scoped === 'function' ? scoped : functions[name]
 				if (typeof fn !== 'function') throw new Error(`Unsupported function "${name}"`)
+				if (fn !== scoped) for (const arg of args) chargeWalk(arg) // builtins may traverse their args
 				return fn(...args)
 			}
 
@@ -533,6 +535,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						if (expression) {
 							let value = evalNode(expression, env)
 							if (value === undefined) value = options.unknownVariableValue
+							chargeWalk(value)
 							result += String(value)
 						}
 						expressionIndex++
@@ -591,7 +594,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						const source = evalNode(prop.argument, env)
 						if (source != null) {
 							const sourceKeys = Object.keys(source)
-							chargeCopiedElements(sourceKeys.length)
+							chargeElements(sourceKeys.length)
 							for (const sourceKey of sourceKeys) {
 								if (!BANNED_PROPS.has(sourceKey)) obj[sourceKey] = source[sourceKey]
 							}
@@ -605,6 +608,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					let key
 					if (prop.computed) {
 						key = evalNode(prop.key, env)
+						chargeWalk(key)
 					} else if (prop.key.type === 'Identifier') {
 						key = prop.key.name
 					} else {
@@ -638,9 +642,12 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 
 			case 'AssignmentExpression': {
 				const rightValue = evalNode(node.right, env)
+				const coerces = !['=', '||=', '&&=', '??='].includes(node.operator)
+				if (coerces) chargeWalk(rightValue)
 
 				const left = node.left
 				if (left.type === 'Identifier') {
+					if (coerces) chargeWalk(env.get(left.name))
 					const newValue = mutateValueForAssignment(node.operator, env.get(left.name), rightValue)
 					env.assign(left.name, newValue)
 					return newValue
@@ -649,7 +656,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					const property = resolveMemberProperty(left, env)
 					assertAssignableMember(object, property, 'Assignment to property')
 
+					if (coerces) chargeWalk(object[property])
 					const newValue = mutateValueForAssignment(node.operator, object[property], rightValue)
+					if (chargeWalk(newValue, object)) throw new Error('Assignment would create a circular reference')
 
 					object[property] = newValue
 					return newValue
@@ -662,6 +671,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const arg = node.argument
 				if (arg.type === 'Identifier') {
 					const delta = node.operator === '++' ? 1 : -1
+					chargeWalk(env.get(arg.name))
 					const oldValue = Number(env.get(arg.name))
 					const newValue = oldValue + delta
 					env.assign(arg.name, newValue)
@@ -670,6 +680,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					const object = evalNode(arg.object, env)
 					const property = resolveMemberProperty(arg, env)
 					assertAssignableMember(object, property, 'Update of property')
+					chargeWalk(object[property])
 
 					switch (node.operator) {
 						case '++':
@@ -689,7 +700,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 		}
 	}
 
-	return evalNode(node, rootEnv)
+	const result = evalNode(node, rootEnv)
+	chargeWalk(result) // the host will likely serialise it
+	return result
 }
 
 /**

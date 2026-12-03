@@ -50,7 +50,7 @@ ResolveExpression(node, getVariable, ExpressionFunctions, {
 })
 ```
 
-Every 100 elements copied by a spread, `arrayConcat` or `arrayFlat` also count as one operation.
+Every 100 elements copied by a spread, or walked when a builtin or coercion reads a nested value, also count as one operation.
 
 ## API
 
