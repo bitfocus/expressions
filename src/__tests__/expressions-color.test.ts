@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { createExpressionFunctions } from '../ExpressionFunctions.js'
 import { ParseExpression } from '../ExpressionParse.js'
 import { ResolveExpression } from '../ExpressionResolve.js'
+import { createTestFunctions } from './test-functions.js'
 
-const ExpressionFunctions = createExpressionFunctions(undefined)
+const ExpressionFunctions = createTestFunctions(undefined)
 
 const VARS: Record<string, any> = {
 	'custom:brand': '#336699',

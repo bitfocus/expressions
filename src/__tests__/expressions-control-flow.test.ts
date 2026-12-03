@@ -321,11 +321,39 @@ describe('spread elements are charged against the operation budget', () => {
 		expect(() => runWithOptions(`let o = { ...${hundredKeys} }; 0`, { maxOperations: 0 })).toThrow(OPS)
 	})
 
-	it('charges builtins for walking their arguments', () => {
+	it('builtins charge for their own work', () => {
 		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
-		expect(runWithOptions(`length(${hundred})`, { maxOperations: 1 })).toBe(100)
-		expect(() => runWithOptions(`length(${hundred})`, { maxOperations: 0 })).toThrow(OPS)
-		expect(() => runWithOptions(`length([${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
+		const charged = (expr: string) => {
+			expect(runWithOptions(`let r = ${expr}; 0`, { maxOperations: 1 })).toBe(0)
+			expect(() => runWithOptions(`let r = ${expr}; 0`, { maxOperations: 0 })).toThrow(OPS)
+		}
+		const free = (expr: string) => expect(runWithOptions(`let r = ${expr}; 0`, { maxOperations: 0 })).toBe(0)
+
+		// Each of these does work proportional to a 100-element input or result
+		charged(`arrayIncludes(${hundred}, 5)`)
+		charged(`join(${hundred})`)
+		charged(`jsonstringify(${hundred})`)
+		charged(`jsonparse('${hundred}')`)
+		charged(`jsonpath(${hundred}, '$[0]')`)
+		charged(`split('${'x,'.repeat(99)}x', ',')`)
+		charged(`split('${'x'.repeat(100)}', '')`)
+		charged(`jsonpath('${' '.repeat(299)}1', '$')`)
+		charged(`replaceAll('${'x'.repeat(100)}', 'x', 'y')`)
+		charged(`objectKeys(${hundred})`)
+		charged(`arrayReverse(${hundred})`)
+
+		// ...while these only look at their argument, or do work independent of its size
+		free(`length(${hundred})`)
+		free(`strlen('${'x'.repeat(1000)}')`)
+		free(`includes('${'x'.repeat(1000)}', 'y')`)
+		free(`concat('${'x'.repeat(1000)}', 'y')`)
+	})
+
+	it('sort costs n log n', () => {
+		// 16 elements * log2(16) = 64 fits in one operation; 32 * 5 = 160 does not
+		const list = (n: number) => '[' + Array.from({ length: n }, (_, i) => n - i).join(',') + ']'
+		expect(runWithOptions(`let r = arraySort(${list(16)}); 0`, { maxOperations: 0 })).toBe(0)
+		expect(() => runWithOptions(`let r = arraySort(${list(32)}); 0`, { maxOperations: 0 })).toThrow(OPS)
 	})
 
 	it('still allows building a moderately sized array by appending in a loop', () => {
@@ -352,6 +380,9 @@ describe('shared nested structures', () => {
 		['member key', 'let o = {}; o[a]'],
 		['computed object key', '({ [a]: 1 })'],
 		['update', 'let b = a; b++'],
+		['string builtin', 'trim(a)'],
+		['number builtin', 'round(a)'],
+		['colour channel', 'rgb(a, 0, 0)'],
 		['returning it', 'a'],
 	])('walking it via %s runs out of budget', (_name, expr) => {
 		expect(() => run(`${DAG} ${expr}`)).toThrow(OPS)

@@ -1,8 +1,10 @@
 import type { JsonValue } from 'type-fest'
+import { chargeCoercion, chargeWalk, type ExpressionContext } from './Budget.js'
 import {
 	buildBlinkFunction,
 	buildOscillateFunction,
 	createExpressionFunctions,
+	type BuiltinFunction,
 	type OscillateClock,
 } from './ExpressionFunctions.js'
 import type { SomeExpressionNode } from './ExpressionParse.js'
@@ -156,7 +158,7 @@ class Environment {
 	}
 }
 
-function generateUnsupportedFallback(name: string) {
+function generateUnsupportedFallback(name: string): BuiltinFunction {
 	return () => {
 		throw new Error(`${name} is not supported here`)
 	}
@@ -194,39 +196,33 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 		checkOperations()
 	}
 
-	// Charge for walking every nested element of `value`, as a full traversal (jsonstringify, String(), ...)
-	// would. Shared subtrees are charged each time they are reached, and a cycle runs out of budget.
-	// Returns true if `target` is inside. Iterative (explicit stack) so a deeply nested value exhausts the
-	// operation budget rather than the native call stack.
-	const chargeWalk = (value: any, target?: object): boolean => {
-		if (value === null || typeof value !== 'object') return false
-		const stack: object[] = [value]
-		while (stack.length > 0) {
-			const node = stack.pop() as any
-			if (node === target) return true
-			const children: any[] = Array.isArray(node) ? node : Object.values(node)
-			chargeElements(children.length)
-			for (const child of children) {
-				if (child !== null && typeof child === 'object') stack.push(child)
-			}
-		}
-		return false
-	}
+	const ctx: ExpressionContext = { charge: chargeElements }
+
+	const parseVariablesOption = options.parseVariables
 
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
-	const functions = Object.assign(Object.create(null), createExpressionFunctions(options.defaultTimezone), {
-		// Cloned like `$(...)`, so an expression can't mutate the host's stored value. Charge for walking it
-		// first, so repeatedly fetching a large host value in a loop can't clone unbounded data for free.
-		getVariable: (variableIdOrLabel: string, name?: string) => {
-			const value = options.getVariableValue(variableIdOrLabel, name)
-			chargeWalk(value)
-			return structuredClone(value)
-		},
-		parseVariables: options.parseVariables || generateUnsupportedFallback('parseVariables'),
-		blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
-		oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
-	})
+	const functions: Record<string, BuiltinFunction> = Object.assign(
+		Object.create(null),
+		createExpressionFunctions(options.defaultTimezone),
+		{
+			// Cloned like `$(...)`, so an expression can't mutate the host's stored value. Charge for walking
+			// it first, so repeatedly fetching a large host value in a loop can't clone unbounded data free.
+			getVariable: (ctx: ExpressionContext, variableIdOrLabel: string, name?: string) => {
+				const value = options.getVariableValue(variableIdOrLabel, name)
+				chargeWalk(ctx, value)
+				return structuredClone(value)
+			},
+			parseVariables: parseVariablesOption
+				? (ctx: ExpressionContext, input: string) => {
+						chargeCoercion(ctx, input)
+						return parseVariablesOption(input)
+					}
+				: generateUnsupportedFallback('parseVariables'),
+			blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
+			oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
+		} satisfies Record<string, BuiltinFunction>
+	)
 
 	// Expand a spread argument into its items, charging each copied item against the budget
 	const spreadMetered = (value: any): any[] => {
@@ -243,7 +239,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	const resolveMemberProperty = (node: any, env: Environment): any => {
 		if (!node.computed && node.property.type === 'Identifier') return node.property.name
 		const property = evalNode(node.property, env)
-		chargeWalk(property)
+		chargeCoercion(ctx, property)
 		// Coerce to a string key once here, so the banned-property guard, the enumerability check and the
 		// actual access all see the same key. A key (object or closure) whose `toString` returns a different
 		// value on each call could otherwise pass the guards as `'x'` but read/write `constructor` or a gap index.
@@ -413,7 +409,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				if (!node.prefix) throw new Error('Unexpected Unary non-prefix')
 
 				const arg = evalNode(node.argument, env)
-				if (node.operator !== '!') chargeWalk(arg)
+				if (node.operator !== '!') chargeCoercion(ctx, arg)
 
 				switch (node.operator) {
 					case '-':
@@ -433,8 +429,8 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const left = evalNode(node.left, env)
 				const right = evalNode(node.right, env)
 				if (node.operator !== '===' && node.operator !== '!==') {
-					chargeWalk(left)
-					chargeWalk(right)
+					chargeCoercion(ctx, left)
+					chargeCoercion(ctx, right)
 				}
 				switch (node.operator) {
 					case '+':
@@ -514,8 +510,8 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const scoped = env.has(name) ? env.get(name) : undefined
 				const fn = typeof scoped === 'function' ? scoped : functions[name]
 				if (typeof fn !== 'function') throw new Error(`Unsupported function "${name}"`)
-				if (fn !== scoped) for (const arg of args) chargeWalk(arg) // builtins may traverse their args
-				return fn(...args)
+				// Builtins take the context first and charge for their own work; closures meter themselves
+				return fn === scoped ? fn(...args) : fn(ctx, ...args)
 			}
 
 			case 'ConditionalExpression':
@@ -524,7 +520,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'CompanionVariable': {
 				if (node.name === undefined) throw new Error('Missing variable identifier')
 				const value = options.getVariableValue(node.name)
-				chargeWalk(value) // charge before cloning, so a large value fetched in a loop isn't free
+				chargeWalk(ctx, value) // charge before cloning, so a large value fetched in a loop isn't free
 				return structuredClone(value)
 			}
 
@@ -548,7 +544,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						if (expression) {
 							let value = evalNode(expression, env)
 							if (value === undefined) value = options.unknownVariableValue
-							chargeWalk(value)
+							chargeCoercion(ctx, value)
 							result += String(value)
 						}
 						expressionIndex++
@@ -621,7 +617,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					let key
 					if (prop.computed) {
 						const rawKey = evalNode(prop.key, env)
-						chargeWalk(rawKey)
+						chargeCoercion(ctx, rawKey)
 						key = String(rawKey) // once, so the guard below and the write see the same key
 					} else if (prop.key.type === 'Identifier') {
 						key = prop.key.name
@@ -657,11 +653,11 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'AssignmentExpression': {
 				const rightValue = evalNode(node.right, env)
 				const coerces = !['=', '||=', '&&=', '??='].includes(node.operator)
-				if (coerces) chargeWalk(rightValue)
+				if (coerces) chargeCoercion(ctx, rightValue)
 
 				const left = node.left
 				if (left.type === 'Identifier') {
-					if (coerces) chargeWalk(env.get(left.name))
+					if (coerces) chargeCoercion(ctx, env.get(left.name))
 					const newValue = mutateValueForAssignment(node.operator, env.get(left.name), rightValue)
 					env.assign(left.name, newValue)
 					return newValue
@@ -670,9 +666,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					const property = resolveMemberProperty(left, env)
 					assertAssignableMember(object, property, 'Assignment to property')
 
-					if (coerces) chargeWalk(object[property])
+					if (coerces) chargeCoercion(ctx, object[property])
 					const newValue = mutateValueForAssignment(node.operator, object[property], rightValue)
-					if (chargeWalk(newValue, object)) throw new Error('Assignment would create a circular reference')
+					if (chargeWalk(ctx, newValue, object)) throw new Error('Assignment would create a circular reference')
 
 					object[property] = newValue
 					return newValue
@@ -685,7 +681,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const arg = node.argument
 				if (arg.type === 'Identifier') {
 					const delta = node.operator === '++' ? 1 : -1
-					chargeWalk(env.get(arg.name))
+					chargeCoercion(ctx, env.get(arg.name))
 					const oldValue = Number(env.get(arg.name))
 					const newValue = oldValue + delta
 					env.assign(arg.name, newValue)
@@ -694,7 +690,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					const object = evalNode(arg.object, env)
 					const property = resolveMemberProperty(arg, env)
 					assertAssignableMember(object, property, 'Update of property')
-					chargeWalk(object[property])
+					chargeCoercion(ctx, object[property])
 
 					switch (node.operator) {
 						case '++':
@@ -715,7 +711,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	}
 
 	const result = evalNode(node, rootEnv)
-	chargeWalk(result) // the host will likely serialise it
+	chargeWalk(ctx, result) // the host will likely serialise it
 	return result
 }
 

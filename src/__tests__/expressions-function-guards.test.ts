@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { buildBlinkFunction, buildOscillateFunction, createExpressionFunctions } from '../ExpressionFunctions.js'
 import { ParseExpression } from '../ExpressionParse.js'
 import { ResolveExpression } from '../ExpressionResolve.js'
+import { buildTestBlinkFunction, buildTestOscillateFunction, createTestFunctions } from './test-functions.js'
 
-const ExpressionFunctions = createExpressionFunctions('UTC')
+const ExpressionFunctions = createTestFunctions('UTC')
 
 function run(expr: string, variables: Record<string, any> = {}): any {
 	return ResolveExpression(ParseExpression(expr), {
@@ -70,8 +70,8 @@ const callback = (a: any) => a
 
 const ALL_FUNCTIONS: Record<string, (...args: any[]) => any> = {
 	...ExpressionFunctions,
-	blink: buildBlinkFunction(() => true),
-	oscillate: buildOscillateFunction({ getCycleFraction: () => 0.25, granularityMs: 100 }),
+	blink: buildTestBlinkFunction(() => true),
+	oscillate: buildTestOscillateFunction({ getCycleFraction: () => 0.25, granularityMs: 100 }),
 }
 
 describe('argument guards', () => {
