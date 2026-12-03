@@ -12,7 +12,10 @@ function run(expr: string): any {
 	})
 }
 
-function runWithOptions(expr: string, options: { maxOperations?: number; maxCallDepth?: number }): any {
+function runWithOptions(
+	expr: string,
+	options: { maxOperations?: number; maxCallDepth?: number; stringConcatenation?: boolean }
+): any {
 	return ResolveExpression(ParseExpression(expr), {
 		unknownVariableValue: '$NA',
 		getVariableValue: noVars,
@@ -324,12 +327,12 @@ describe('spread elements are charged against the operation budget', () => {
 	it('builtins charge for their own work', () => {
 		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
 		const charged = (expr: string) => {
-			expect(runWithOptions(`let r = ${expr}; 0`, { maxOperations: 1 })).toBe(0)
+			expect(runWithOptions(`let r = ${expr}; 0`, { maxOperations: 5 })).toBe(0)
 			expect(() => runWithOptions(`let r = ${expr}; 0`, { maxOperations: 0 })).toThrow(OPS)
 		}
 		const free = (expr: string) => expect(runWithOptions(`let r = ${expr}; 0`, { maxOperations: 0 })).toBe(0)
 
-		// Each of these does work proportional to a 100-element input or result
+		// Each of these does work proportional to a 100-element (or character) input or result
 		charged(`arrayIncludes(${hundred}, 5)`)
 		charged(`join(${hundred})`)
 		charged(`jsonstringify(${hundred})`)
@@ -342,11 +345,23 @@ describe('spread elements are charged against the operation budget', () => {
 		charged(`objectKeys(${hundred})`)
 		charged(`arrayReverse(${hundred})`)
 
+		// Text is charged by length, whether read or produced
+		const text = `'${'x'.repeat(100)}'`
+		charged(`toUpperCase(${text})`)
+		charged(`includes(${text}, 'y')`)
+		charged(`concat(${text})`)
+		charged(`trim(${text})`)
+		charged(`encode(${text}, 'hex')`)
+		charged(`join(['a', 'b'], ${text})`)
+		charged(`replaceAll('${'x'.repeat(10)}', 'x', '${'y'.repeat(9)}')`)
+		charged(`jsonstringify([${text}])`)
+		charged(`${text} === 'y'`)
+		charged(`\`\${${text}}\``)
+
 		// ...while these only look at their argument, or do work independent of its size
 		free(`length(${hundred})`)
-		free(`strlen('${'x'.repeat(1000)}')`)
-		free(`includes('${'x'.repeat(1000)}', 'y')`)
-		free(`concat('${'x'.repeat(1000)}', 'y')`)
+		free(`round(1.5)`)
+		free(`'${'x'.repeat(98)}'`)
 	})
 
 	it('sort costs n log n', () => {
@@ -354,6 +369,49 @@ describe('spread elements are charged against the operation budget', () => {
 		const list = (n: number) => '[' + Array.from({ length: n }, (_, i) => n - i).join(',') + ']'
 		expect(runWithOptions(`let r = arraySort(${list(16)}); 0`, { maxOperations: 0 })).toBe(0)
 		expect(() => runWithOptions(`let r = arraySort(${list(32)}); 0`, { maxOperations: 0 })).toThrow(OPS)
+	})
+
+	it.each([
+		['concat()', 's = concat(s, s)'],
+		['a template literal', 's = `${s}${s}`'],
+	])('doubling a string with %s in a loop exhausts the budget', (_, step) => {
+		const start = Date.now()
+		expect(() => run(`let s = 'a'; for (let i = 0; i < 40; i++) { ${step} }; strlen(s)`)).toThrow(OPS)
+		expect(Date.now() - start).toBeLessThan(1000)
+	})
+
+	it('doubling a string with + (stringConcatenation) in a loop exhausts the budget', () => {
+		expect(() =>
+			runWithOptions(`let s = 'a'; for (let i = 0; i < 40; i++) { s = s + s }; strlen(s)`, {
+				stringConcatenation: true,
+			})
+		).toThrow(OPS)
+	})
+
+	it('repeatedly processing a large string is charged', () => {
+		const large = (expr: string) =>
+			`let s = 'a'; for (let i = 0; i < 20; i++) { s = concat(s, s) }; for (let i = 0; i < 10000; i++) { ${expr} }; 0`
+		for (const expr of [
+			'toUpperCase(s)',
+			"replaceAll(s, 'a', 'b')",
+			"includes(s, 'b')",
+			"s === 'b'",
+			'strlen(`${s}`)',
+		]) {
+			expect(() => run(large(expr))).toThrow(OPS)
+		}
+	})
+
+	it('iterating or spreading a string is charged before the characters are copied', () => {
+		expect(() => runWithOptions(`for (const c of '${'x'.repeat(200)}') { break }; 0`, { maxOperations: 1 })).toThrow(
+			OPS
+		)
+		expect(() => runWithOptions(`[...'${'x'.repeat(200)}']; 0`, { maxOperations: 1 })).toThrow(OPS)
+		expect(() => runWithOptions(`({...'${'x'.repeat(200)}'}); 0`, { maxOperations: 1 })).toThrow(OPS)
+	})
+
+	it('still allows building a moderately sized string by appending in a loop', () => {
+		expect(run("let s = ''; for (let i = 0; i < 1000; i++) { s = concat(s, 'x') }; strlen(s)")).toBe(1000)
 	})
 
 	it('still allows building a moderately sized array by appending in a loop', () => {

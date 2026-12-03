@@ -9,7 +9,7 @@ import { colord, extend, type AnyColor, type Colord } from 'colord-for-expressio
 import labPlugin from 'colord-for-expressions/plugins/lab'
 import mixPlugin from 'colord-for-expressions/plugins/mix'
 import namesPlugin from 'colord-for-expressions/plugins/names'
-import { chargeCoercion, type ExpressionContext } from './Budget.js'
+import { chargeCoercion, chargeText, type ExpressionContext } from './Budget.js'
 import type { BuiltinFunction } from './ExpressionFunctions.js'
 
 // `names` adds the CSS colour keywords ('red', 'rebeccapurple'), and `mix` backs colorMix() - which
@@ -23,6 +23,7 @@ extend([namesPlugin, mixPlugin, labPlugin])
  * can pick its own fallback. Out-of-range values are left to colord, which clamps them (and wraps hues).
  */
 function parseChannel(ctx: ExpressionContext, value: unknown, percentScale: number): number | null {
+	chargeCoercion(ctx, value)
 	if (typeof value === 'string' && value.trim().endsWith('%')) {
 		const percent = Number(value.trim().slice(0, -1))
 		return Number.isFinite(percent) ? (percent / 100) * percentScale : null
@@ -30,7 +31,6 @@ function parseChannel(ctx: ExpressionContext, value: unknown, percentScale: numb
 
 	// Values with no numeric form at all - a null-prototype object, or `{ toString: 5 }` - make Number()
 	// throw rather than give NaN, and a throw here would take the whole expression down
-	chargeCoercion(ctx, value)
 	try {
 		const num = Number(value)
 		return Number.isFinite(num) ? num : null
@@ -66,7 +66,8 @@ function colorFromNumber(value: number): Colord | null {
  * (`'#f00'`, `'rgb(255 0 0)'`, `'hsl(0, 100%, 50%)'`, `'red'`), a 24-bit number, or a component object
  * as returned by the `colorTo*` functions. Returns null when the value is not a colour.
  */
-function toColor(value: unknown): Colord | null {
+function toColor(ctx: ExpressionContext, value: unknown): Colord | null {
+	chargeText(ctx, value)
 	if (typeof value === 'number') return colorFromNumber(value)
 	if (typeof value !== 'string' && (typeof value !== 'object' || value === null || Array.isArray(value))) return null
 
@@ -101,7 +102,7 @@ function buildColorFunction(
 ): BuiltinFunction {
 	return (ctx, ...args) => {
 		if (args.length === 1) {
-			const color = toColor(args[0])
+			const color = toColor(ctx, args[0])
 			return color ? format(color) : null
 		}
 
@@ -115,8 +116,8 @@ function buildColorFunction(
 
 /** Build one of the `colorTo*` functions, which decompose a colour into its channels. */
 function buildColorConverter<T>(convert: (color: Colord) => T): BuiltinFunction {
-	return (_ctx, value): T | null => {
-		const color = toColor(value)
+	return (ctx, value): T | null => {
+		const color = toColor(ctx, value)
 		return color ? convert(color) : null
 	}
 }
@@ -130,7 +131,7 @@ function buildColorManipulator(
 	manipulate: (ctx: ExpressionContext, color: Colord, ...args: any[]) => Colord
 ): BuiltinFunction {
 	return (ctx, value, ...args): string | null => {
-		const color = toColor(value)
+		const color = toColor(ctx, value)
 		return color ? toRgbString(manipulate(ctx, color, ...args)) : null
 	}
 }
@@ -192,7 +193,7 @@ export const COLOR_FUNCTIONS: Record<string, BuiltinFunction> = {
 	colorToHsl: buildColorConverter((color) => color.toHsl()),
 	colorToHsv: buildColorConverter((color) => color.toHsv()),
 	colorToHex: buildColorConverter((color) => color.toHex()),
-	isColor: (_ctx, value) => toColor(value) !== null,
+	isColor: (ctx, value) => toColor(ctx, value) !== null,
 
 	// Manipulating colours
 	colorAlpha: buildColorManipulator((ctx, color, a) => color.alpha(alphaChannel(ctx, a))),
@@ -208,8 +209,8 @@ export const COLOR_FUNCTIONS: Record<string, BuiltinFunction> = {
 	),
 	colorInvert: buildColorManipulator((_ctx, color) => color.invert()),
 	colorMix: (ctx, a, b, ratio) => {
-		const from = toColor(a)
-		const to = toColor(b)
+		const from = toColor(ctx, a)
+		const to = toColor(ctx, b)
 		if (!from || !to) return null
 
 		return toRgbString(from.mix(to, parseChannel(ctx, ratio, 1) ?? DEFAULT_MIX_RATIO))

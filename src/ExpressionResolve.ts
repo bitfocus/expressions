@@ -1,5 +1,5 @@
 import type { JsonValue } from 'type-fest'
-import { chargeCoercion, chargeWalk, type ExpressionContext } from './Budget.js'
+import { chargeCoercion, chargeCopy, chargeText, chargeWalk, type ExpressionContext } from './Budget.js'
 import {
 	buildBlinkFunction,
 	buildOscillateFunction,
@@ -26,9 +26,10 @@ export const BANNED_PROPS = new Set([
 // checks can pass a much lower limit.
 export const DEFAULT_MAX_OPERATIONS = 50_000
 export const DEFAULT_MAX_CALL_DEPTH = 250
-// Every N elements copied by a spread, or walked when a builtin/coercion traverses a value, count as one
-// operation. Stops doubling loops allocating unbounded memory, and `a = [a, a]` loops costing 2^n to walk. 100 is a rough pick: about the CPU cost of a loop iteration, and allows ~3k
-// element arrays to be built by appending in a loop at the default budget.
+// Every N elements copied by a spread, walked when a builtin/coercion traverses a value, or characters of
+// text read or copied, count as one operation. Stops doubling loops allocating unbounded memory, and
+// `a = [a, a]` loops costing 2^n to walk. 100 is a rough pick: about the CPU cost of a loop iteration, and
+// allows ~3k element arrays (or characters) to be built by appending in a loop at the default budget.
 const ELEMENTS_PER_OPERATION = 100
 
 export interface ResolveExpressionOptions {
@@ -209,9 +210,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			// Cloned like `$(...)`, so an expression can't mutate the host's stored value. Charge for walking
 			// it first, so repeatedly fetching a large host value in a loop can't clone unbounded data free.
 			getVariable: (ctx: ExpressionContext, variableIdOrLabel: string, name?: string) => {
-				const value = options.getVariableValue(variableIdOrLabel, name)
-				chargeWalk(ctx, value)
-				return structuredClone(value)
+				return cloneVariable(options.getVariableValue(variableIdOrLabel, name))
 			},
 			parseVariables: parseVariablesOption
 				? (ctx: ExpressionContext, input: string) => {
@@ -224,8 +223,21 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 		} satisfies Record<string, BuiltinFunction>
 	)
 
-	// Expand a spread argument into its items, charging each copied item against the budget
+	// Host values are cloned so an expression can't mutate them. Charge for the copy first, so fetching a
+	// large value in a loop isn't free. Primitives are immutable, so are returned as-is.
+	const cloneVariable = (value: any): any => {
+		if (value === null || typeof value !== 'object') return value
+		chargeCopy(ctx, value)
+		return structuredClone(value)
+	}
+
+	// Expand a spread or for...of value into its items, charging each item against the budget before
+	// they are copied (a string is split into characters)
 	const spreadMetered = (value: any): any[] => {
+		if (typeof value === 'string') {
+			chargeText(ctx, value)
+			return Array.from(value)
+		}
 		const items = spreadIterable(value)
 		chargeElements(items.length)
 		return items
@@ -374,7 +386,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			}
 
 			case 'ForOfStatement': {
-				const iterable = spreadIterable(evalNode(node.right, env))
+				const iterable = spreadMetered(evalNode(node.right, env))
 				for (const item of iterable) {
 					const iterEnv = new Environment(env)
 					bindForOfTarget(node.left, item, iterEnv)
@@ -431,6 +443,10 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				if (node.operator !== '===' && node.operator !== '!==') {
 					chargeCoercion(ctx, left)
 					chargeCoercion(ctx, right)
+				} else {
+					// Strict equality of two strings compares their characters
+					chargeText(ctx, left)
+					chargeText(ctx, right)
 				}
 				switch (node.operator) {
 					case '+':
@@ -519,9 +535,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 
 			case 'CompanionVariable': {
 				if (node.name === undefined) throw new Error('Missing variable identifier')
-				const value = options.getVariableValue(node.name)
-				chargeWalk(ctx, value) // charge before cloning, so a large value fetched in a loop isn't free
-				return structuredClone(value)
+				return cloneVariable(options.getVariableValue(node.name))
 			}
 
 			case 'TemplateLiteral': {
@@ -602,6 +616,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						// Uses direct assignment of own keys (not Object.assign) so it cannot trigger prototype pollution.
 						const source = evalNode(prop.argument, env)
 						if (source != null) {
+							chargeText(ctx, source)
 							const sourceKeys = Object.keys(source)
 							chargeElements(sourceKeys.length)
 							for (const sourceKey of sourceKeys) {
@@ -711,7 +726,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	}
 
 	const result = evalNode(node, rootEnv)
-	chargeWalk(ctx, result) // the host will likely serialise it
+	chargeCopy(ctx, result) // the host will likely serialise it
 	return result
 }
 

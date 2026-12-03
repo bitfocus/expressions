@@ -55,7 +55,11 @@ ResolveExpression(node, {
 })
 ```
 
-Builtins and spreads also charge for the work they do, at 100 elements (array items, object values, matches, ...) per operation.
+Builtins, spreads and coercions also charge for the work they do, at 100 elements per operation. An element
+is an array item or object value copied or walked, or a character of text read or produced. So repeatedly
+doubling a string, or calling `toUpperCase` on a large one in a loop, runs out of budget instead of
+allocating gigabytes. Normal button text costs next to nothing. 100 is a rough pick, about the cost of one
+loop iteration. At the default budget it lets you build about 3k items or characters by appending in a loop.
 
 ## API
 

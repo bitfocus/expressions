@@ -10,30 +10,46 @@ export interface ExpressionContext {
 /** A context with no limit, for calling builtins outside an evaluation (e.g. in tests). */
 export const UNLIMITED_CONTEXT: ExpressionContext = { charge: () => {} }
 
+/** Charge for reading or copying a string: one element per character. Non-strings are free. */
+export function chargeText(ctx: ExpressionContext, value: unknown): void {
+	if (typeof value === 'string') ctx.charge(value.length)
+}
+
 /**
- * Charge for converting `value` to a string or number. Only arrays cost anything: `String(array)` joins
- * nested arrays recursively (exponential for `a = [a, a]`), while an object is just `[object Object]`.
- * Iterative (explicit stack) so a deeply nested value exhausts the budget, not the native call stack.
+ * Charge for converting `value` to a string or number: a string by its length, an array by its nested
+ * elements and the strings in them (`String(array)` joins nested arrays recursively), an object nothing
+ * (it is just `[object Object]`). Iterative, so deep nesting exhausts the budget, not the native stack.
  */
 export function chargeCoercion(ctx: ExpressionContext, value: unknown): void {
-	if (!Array.isArray(value)) return
+	if (!Array.isArray(value)) return chargeText(ctx, value)
 	const stack: unknown[][] = [value]
 	while (stack.length > 0) {
 		const arr = stack.pop() as unknown[]
 		ctx.charge(arr.length)
 		for (const item of arr) {
 			if (Array.isArray(item)) stack.push(item)
+			else chargeText(ctx, item)
 		}
 	}
 }
 
 /**
  * Charge for walking every nested array element and object value of `value`, as a full traversal
- * (jsonstringify, jsonpath, serialising the result) would. Shared subtrees are charged each time they are
- * reached, and a cycle runs out of budget. Returns true if `target` is found inside. Iterative (explicit
- * stack) so a deeply nested value exhausts the budget, not the native call stack.
+ * (jsonpath, the circular reference check) would. Shared subtrees are charged each time they are reached,
+ * and a cycle runs out of budget. Returns true if `target` is found inside.
  */
 export function chargeWalk(ctx: ExpressionContext, value: unknown, target?: object): boolean {
+	return walk(ctx, value, target, false)
+}
+
+/** As `chargeWalk`, plus the length of every string reached: the cost of cloning or serialising `value`. */
+export function chargeCopy(ctx: ExpressionContext, value: unknown): void {
+	walk(ctx, value, undefined, true)
+}
+
+// Iterative (explicit stack) so a deeply nested value exhausts the budget, not the native call stack
+function walk(ctx: ExpressionContext, value: unknown, target: object | undefined, text: boolean): boolean {
+	if (text) chargeText(ctx, value)
 	if (value === null || typeof value !== 'object') return false
 	const stack: object[] = [value]
 	while (stack.length > 0) {
@@ -43,6 +59,7 @@ export function chargeWalk(ctx: ExpressionContext, value: unknown, target?: obje
 		ctx.charge(children.length)
 		for (const child of children) {
 			if (child !== null && typeof child === 'object') stack.push(child)
+			else if (text) chargeText(ctx, child)
 		}
 	}
 	return false

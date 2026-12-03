@@ -1,6 +1,13 @@
 import { JSONPath } from 'jsonpath-plus'
 import { countGraphemes } from 'unicode-segmenter/grapheme'
-import { chargeCoercion, chargeWalk, UNLIMITED_CONTEXT, type ExpressionContext } from './Budget.js'
+import {
+	chargeCoercion,
+	chargeCopy,
+	chargeText,
+	chargeWalk,
+	UNLIMITED_CONTEXT,
+	type ExpressionContext,
+} from './Budget.js'
 import { COLOR_FUNCTIONS } from './ColorFunctions.js'
 import { getZonedDateParts, zonedTimeToUtc, type ZonedDateParts } from './Timezone.js'
 import { msToStamp, pad } from './Util.js'
@@ -11,11 +18,14 @@ import { msToStamp, pad } from './Util.js'
  * would take it down. The coercions below degrade instead, to '' / NaN / null / undefined.
  */
 
-/** Never throws: values with no usable `toString` (`{ toString: 5 }`, a null-prototype object) give ''. */
+/**
+ * Never throws: values with no usable `toString` (`{ toString: 5 }`, a null-prototype object) give ''.
+ * Charges the text's length, so every builtin pays for the text it is given.
+ */
 function toString(ctx: ExpressionContext, v: any): string {
 	if (v === undefined) return ''
-	if (typeof v === 'string') return v
 	chargeCoercion(ctx, v)
+	if (typeof v === 'string') return v
 	try {
 		return String(v)
 	} catch (_e) {
@@ -128,7 +138,8 @@ function toInstant(ctx: ExpressionContext, v: any): number | null {
  * Only a non-empty string can be a format; anything else uses the default rather than being stringified
  * into one `msToStamp` would reject. A malformed string format is still its error to report.
  */
-function toStampFormat(type: any, fallback: string): string {
+function toStampFormat(ctx: ExpressionContext, type: any, fallback: string): string {
+	chargeText(ctx, type)
 	return typeof type === 'string' && type ? type : fallback
 }
 
@@ -142,7 +153,8 @@ function assertFunction(fn: unknown, name: string): asserts fn is ExpressionCall
 	if (typeof fn !== 'function') throw new Error(`${name}() requires a function as its callback argument`)
 }
 
-function toDate(v: any): Date | null {
+function toDate(ctx: ExpressionContext, v: any): Date | null {
+	chargeText(ctx, v)
 	let d: Date | undefined
 	if (v instanceof Date) d = v
 	else if (typeof v === 'number') d = new Date(v)
@@ -153,8 +165,8 @@ function toDate(v: any): Date | null {
 	return d && !isNaN(d.getTime()) ? d : null
 }
 
-function getDatePart(v: any, tz: string | undefined, key: keyof ZonedDateParts): number | null {
-	const d = toDate(v)
+function getDatePart(ctx: ExpressionContext, v: any, tz: string | undefined, key: keyof ZonedDateParts): number | null {
+	const d = toDate(ctx, v)
 	if (!d) return null
 	const parts = getZonedDateParts(d, tz)
 	return parts ? parts[key] : null
@@ -298,6 +310,7 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 			len = v.toString().length
 		} else if (typeof v === 'string') {
 			// So we handle UTF graphemes correctly
+			chargeText(ctx, v)
 			len = countGraphemes(v)
 		} else if (v instanceof RegExp) {
 			len = v.toString().length
@@ -327,6 +340,7 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 	isNumber: (ctx, v) => {
 		if (typeof v === 'number' || typeof v === 'bigint') return !Number.isNaN(v)
 		// Reject blank strings, which Number() would coerce to 0
+		chargeText(ctx, v)
 		if (typeof v === 'string') return v.trim() !== '' && !isNaN(Number(v))
 		return false
 	},
@@ -373,8 +387,11 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 		return input.split(sep)
 	},
 	join: (ctx, arr = [], separator = ',') => {
-		if (Array.isArray(arr)) ctx.charge(arr.length)
-		return (Array.isArray(arr) ? arr.map((v) => toString(ctx, v)) : [toString(ctx, arr)]).join(toString(ctx, separator))
+		const sep = toString(ctx, separator)
+		if (!Array.isArray(arr)) return toString(ctx, arr)
+		// The separator is copied between every pair
+		ctx.charge(arr.length + sep.length * Math.max(0, arr.length - 1))
+		return arr.map((v) => toString(ctx, v)).join(sep)
 	},
 	concat: (ctx, ...strs) => ''.concat(...strs.map((v) => toString(ctx, v))),
 	includes: (ctx, str, arg) => {
@@ -395,8 +412,10 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 	replaceAll: (ctx, str, find, replace) => {
 		const input = toString(ctx, str)
 		const search = toString(ctx, find)
-		ctx.charge(countOccurrences(input, search))
-		return input.replaceAll(search, toString(ctx, replace))
+		const replacement = toString(ctx, replace)
+		// Each occurrence costs a match, plus the replacement it copies in
+		ctx.charge(countOccurrences(input, search) * (1 + replacement.length))
+		return input.replaceAll(search, replacement)
 	},
 	stringCompare: (ctx, a, b) => {
 		return toString(ctx, a).localeCompare(toString(ctx, b))
@@ -424,6 +443,7 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 
 	// Bool operations
 	bool: (ctx, v) => {
+		chargeText(ctx, v)
 		if (typeof v === 'string') v = v.toLowerCase()
 		return !!v && v !== 'false' && v !== '0'
 	},
@@ -479,7 +499,7 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 		return value
 	},
 	jsonstringify: (ctx, obj) => {
-		chargeWalk(ctx, obj)
+		chargeCopy(ctx, obj)
 		try {
 			return JSON.stringify(obj)
 		} catch (_e) {
@@ -617,10 +637,10 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 		}
 	},
 	secondsToTimestamp: (ctx, v, type) => {
-		return msToStamp(toNumber(ctx, v) * 1000, toStampFormat(type, 'nHH:mm:ss'))
+		return msToStamp(toNumber(ctx, v) * 1000, toStampFormat(ctx, type, 'nHH:mm:ss'))
 	},
 	msToTimestamp: (ctx, v, type) => {
-		return msToStamp(toNumber(ctx, v), toStampFormat(type, 'nmm:ss.S'))
+		return msToStamp(toNumber(ctx, v), toStampFormat(ctx, type, 'nmm:ss.S'))
 	},
 	timeOffset: (ctx, time, offset, hr12 = false) => {
 		// Anything that isn't a time-of-day has nothing to shift
@@ -635,6 +655,7 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 		let offsetSeconds = 0
 
 		if (typeof offset === 'string') {
+			chargeText(ctx, offset)
 			let diff = offset
 			const negative = diff.startsWith('-')
 
@@ -688,7 +709,7 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 
 	// Date operations (timezone-independent: operates on the absolute instant)
 	parseDate: (ctx, v) => {
-		const d = toDate(v)
+		const d = toDate(ctx, v)
 		return d ? d.getTime() : null
 	},
 
@@ -710,7 +731,10 @@ function buildDateFunctions(
 	getDefaultTimezone: () => string | undefined,
 	getDefaultLocale: () => string | undefined
 ): Record<string, BuiltinFunction> {
-	const resolveTz = (tz: any): string | undefined => (typeof tz === 'string' && tz ? tz : getDefaultTimezone())
+	const resolveTz = (ctx: ExpressionContext, tz: any): string | undefined => {
+		chargeText(ctx, tz)
+		return typeof tz === 'string' && tz ? tz : getDefaultTimezone()
+	}
 
 	// Add whole calendar units (day/month/year) to `d` as observed in the factory timezone, holding
 	// the wall-clock time-of-day constant across DST transitions. Computing this with process-local
@@ -735,15 +759,15 @@ function buildDateFunctions(
 	}
 
 	return {
-		dateYear: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'year'),
-		dateMonth: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'month'),
-		dateDay: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'day'),
-		dateHour: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'hour'),
-		dateMinute: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'minute'),
-		dateSecond: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'second'),
-		dateWeekday: (ctx, v, tz) => getDatePart(v, resolveTz(tz), 'weekday'),
+		dateYear: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'year'),
+		dateMonth: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'month'),
+		dateDay: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'day'),
+		dateHour: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'hour'),
+		dateMinute: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'minute'),
+		dateSecond: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'second'),
+		dateWeekday: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'weekday'),
 		dateFormat: (ctx, v, fmt, tz, locale) => {
-			const d = toDate(v)
+			const d = toDate(ctx, v)
 			if (!d) {
 				return ''
 			}
@@ -754,7 +778,7 @@ function buildDateFunctions(
 				return d.toISOString()
 			}
 
-			const parts = getZonedDateParts(d, resolveTz(tz))
+			const parts = getZonedDateParts(d, resolveTz(ctx, tz))
 			if (!parts) {
 				return ''
 			}
@@ -813,7 +837,7 @@ function buildDateFunctions(
 			return result
 		},
 		dateAdd: (ctx, v, amount, unit) => {
-			const d = toDate(v)
+			const d = toDate(ctx, v)
 			if (!d) {
 				return null
 			}
@@ -943,6 +967,7 @@ export function buildOscillateFunction(clock: OscillateClock): BuiltinFunction {
 		// Wrap into 0-1, tolerating both out-of-range clocks and negative phase offsets
 		const t = ((raw % 1) + 1) % 1
 
+		chargeText(ctx, waveform)
 		switch (typeof waveform === 'string' ? waveform.toLowerCase() : 'sine') {
 			case 'sine':
 				// Shifted a quarter turn so the cycle starts at 0, peaks at 1 halfway, and returns to 0
