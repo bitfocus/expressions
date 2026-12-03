@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.3](https://github.com/bitfocus/expressions/compare/v1.1.2...v1.1.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* address review findings on the budget guards ([255091b](https://github.com/bitfocus/expressions/commit/255091b1c80a4714b22414b8becfbf5fd6070032))
+* avoid call stack overflow when spreading large arrays ([c8d16ee](https://github.com/bitfocus/expressions/commit/c8d16eeadb0432f4bba934840e9d98b86a7d0f26))
+* bound memory and CPU of expression evaluation ([2281365](https://github.com/bitfocus/expressions/commit/2281365f3386615730803688340ce5c2b79d7ebf))
+* charge for walking nested values, and block circular references ([9d18ad7](https://github.com/bitfocus/expressions/commit/9d18ad79ed70abed085d25f893b0703789730c0d))
+* charge spread and array-growing builtins against the operation budget ([997d862](https://github.com/bitfocus/expressions/commit/997d86285161945b44f47b007639c538d8fae3f0))
+* clone values returned by getVariable() ([19aa953](https://github.com/bitfocus/expressions/commit/19aa953a176ab52d3c203d286b92babea8eef3b6))
+* disallow array index writes that leave gaps ([c510464](https://github.com/bitfocus/expressions/commit/c5104640e5919dee332405f595cf94d67a3ac6c3))
+
 ## [1.1.2](https://github.com/bitfocus/expressions/compare/v1.1.1...v1.1.2) (2026-12-01)
 
 
