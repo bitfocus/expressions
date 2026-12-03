@@ -442,7 +442,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const args: any[] = []
 				for (const arg of node.arguments) {
 					if (arg.type === 'SpreadElement') {
-						args.push(...spreadIterable(evalNode(arg.argument, env)))
+						for (const item of spreadIterable(evalNode(arg.argument, env))) args.push(item)
 					} else {
 						args.push(evalNode(arg, env))
 					}
@@ -506,7 +506,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				for (const elm of node.elements) {
 					if (!elm) continue // holes (`[1, , 3]`)
 					if (elm.type === 'SpreadElement') {
-						vals.push(...spreadIterable(evalNode(elm.argument, env)))
+						for (const item of spreadIterable(evalNode(elm.argument, env))) vals.push(item)
 					} else {
 						vals.push(evalNode(elm, env))
 					}
