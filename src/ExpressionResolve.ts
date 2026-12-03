@@ -199,7 +199,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
 	const functions = Object.assign(Object.create(null), builtins, {
-		getVariable: options.getVariableValue,
+		// Cloned like `$(...)`, so an expression can't mutate the host's stored value
+		getVariable: (variableIdOrLabel: string, name?: string) =>
+			structuredClone(options.getVariableValue(variableIdOrLabel, name)),
 		parseVariables: options.parseVariables || generateUnsupportedFallback('parseVariables'),
 		blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
 		oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),

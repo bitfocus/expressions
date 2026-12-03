@@ -183,5 +183,18 @@ describe('expression sandbox', () => {
 			expect(result).toEqual([99, 2, 3])
 			expect(source).toEqual([1, 2, 3])
 		})
+
+		it('mutating a value read via getVariable() does not affect the source', () => {
+			const source = { x: 1 }
+			const getValue = (variableId: string, name?: string): any =>
+				variableId === 'my' && name === 'obj' ? source : undefined
+			const result = ResolveExpression(ParseExpression("v = getVariable('my', 'obj'); v.x = 99; v"), {
+				unknownVariableValue: '$NA',
+				getVariableValue: getValue,
+				parseVariables: null,
+			})
+			expect(result).toEqual({ x: 99 })
+			expect(source).toEqual({ x: 1 })
+		})
 	})
 })
