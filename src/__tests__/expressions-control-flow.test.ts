@@ -281,3 +281,53 @@ describe('budget boundaries (stupidly low limits)', () => {
 		expect(runWithOptions(expr, { maxOperations: 5 })).toBe(5)
 	})
 })
+
+describe('spread elements are charged against the operation budget', () => {
+	const OPS = /maximum number of operations/
+
+	it('aborts exponential growth via array spread inside a loop', () => {
+		// Each iteration doubles `a`; without charging the copies this allocates ~2^40 elements in 40 operations
+		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = [...a, ...a] }; 0')).toThrow(OPS)
+	})
+
+	it('aborts exponential growth via spread call arguments', () => {
+		// (a lower limit, as V8's own argument-count limit would otherwise trip first)
+		expect(() =>
+			runWithOptions('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayConcat(...a, ...a) }; 0', {
+				maxOperations: 1000,
+			})
+		).toThrow(OPS)
+	})
+
+	it('aborts exponential growth via arrayConcat and arrayFlat', () => {
+		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayConcat(a, a) }; 0')).toThrow(OPS)
+		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayFlat([a, a]) }; 0')).toThrow(OPS)
+	})
+
+	it('charges 1 operation per 100 copied elements, accumulating across spreads', () => {
+		// 100 elements fit in a budget of 1, 101 do not
+		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
+		expect(runWithOptions(`length([...${hundred}])`, { maxOperations: 1 })).toBe(100)
+		expect(() => runWithOptions(`length([...${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
+		expect(() => runWithOptions(`length([...${hundred}, ...[1]])`, { maxOperations: 0 })).toThrow(OPS)
+		// Small spreads add up instead of each costing a whole operation
+		expect(runWithOptions('[...[1, 2], ...[3]]', { maxOperations: 0 })).toEqual([1, 2, 3])
+		expect(runWithOptions('max(...[1, 2, 3])', { maxOperations: 0 })).toBe(3)
+		expect(runWithOptions('({ ...{ a: 1 }, ...{ b: 2 } })', { maxOperations: 0 })).toEqual({ a: 1, b: 2 })
+		expect(runWithOptions('arrayConcat([1, 2], 3)', { maxOperations: 0 })).toEqual([1, 2, 3])
+		expect(runWithOptions('arrayFlat([[1, 2], 3])', { maxOperations: 0 })).toEqual([1, 2, 3])
+	})
+
+	it('charges object spread and the array-growing builtins', () => {
+		const hundredKeys = '{' + Array.from({ length: 100 }, (_, i) => `k${i}: ${i}`).join(',') + '}'
+		expect(() => runWithOptions(`({ ...${hundredKeys} })`, { maxOperations: 0 })).toThrow(OPS)
+		expect(runWithOptions(`length({ ...${hundredKeys} })`, { maxOperations: 1 })).toBe(100)
+		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
+		expect(() => runWithOptions(`arrayConcat(${hundred})`, { maxOperations: 0 })).toThrow(OPS)
+		expect(() => runWithOptions(`arrayFlat([${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
+	})
+
+	it('still allows building a moderately sized array by appending in a loop', () => {
+		expect(run('let out = []; for (let i = 0; i < 1000; i++) { out = [...out, i] }; length(out)')).toBe(1000)
+	})
+})

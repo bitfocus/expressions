@@ -24,6 +24,10 @@ export const BANNED_PROPS = new Set([
 // checks can pass a much lower limit.
 export const DEFAULT_MAX_OPERATIONS = 50_000
 export const DEFAULT_MAX_CALL_DEPTH = 250
+// Every N elements copied by a spread, `arrayConcat` or `arrayFlat` count as one operation, so a doubling loop
+// can't allocate unbounded memory. 100 is a rough pick: about the CPU cost of a loop iteration, and allows ~3k
+// element arrays to be built by appending in a loop at the default budget.
+const ELEMENTS_PER_OPERATION = 100
 
 export interface ResolveExpressionOptions {
 	/** The value to substitute when a variable is undefined */
@@ -57,7 +61,10 @@ export interface ResolveExpressionOptions {
 	 */
 	oscillate?: OscillateClock
 
-	/** Maximum number of loop iterations + function calls before aborting (default DEFAULT_MAX_OPERATIONS) */
+	/**
+	 * Maximum number of loop iterations + function calls before aborting (default DEFAULT_MAX_OPERATIONS).
+	 * Every 100 elements copied by a spread, `arrayConcat` or `arrayFlat` also count as one operation.
+	 */
 	maxOperations?: number
 	/** Maximum closure call-stack depth before aborting (default DEFAULT_MAX_CALL_DEPTH) */
 	maxCallDepth?: number
@@ -165,21 +172,61 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	const blinkOption = options.blink
 	const oscillateOption = options.oscillate
 
+	// Per-evaluation execution budget
+	let operations = 0
+	let callDepth = 0
+	// Copied elements not yet charged as a whole operation, so small spreads add up rather than each
+	// rounding up to a full operation
+	let pendingCopiedElements = 0
+	const checkOperations = () => {
+		if (operations > maxOperations)
+			throw new ExpressionBudgetError('Expression evaluation exceeded the maximum number of operations')
+	}
+	const tickOperation = () => {
+		operations++
+		checkOperations()
+	}
+	// Charge `count` element copies. Called before the copy is made, so an over-budget copy never allocates.
+	const chargeCopiedElements = (count: number) => {
+		pendingCopiedElements += count
+		operations += Math.floor(pendingCopiedElements / ELEMENTS_PER_OPERATION)
+		pendingCopiedElements %= ELEMENTS_PER_OPERATION
+		checkOperations()
+	}
+
+	const builtins = createExpressionFunctions(options.defaultTimezone)
+
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
-	const functions = Object.assign(Object.create(null), createExpressionFunctions(options.defaultTimezone), {
+	const functions = Object.assign(Object.create(null), builtins, {
 		getVariable: options.getVariableValue,
 		parseVariables: options.parseVariables || generateUnsupportedFallback('parseVariables'),
 		blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
 		oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
+
+		// These can produce an array larger than any of their inputs (`a = arrayConcat(a, a)` doubles),
+		// so they are metered like a spread. Other array builtins never outgrow their input.
+		arrayConcat: (...arrs: any[]) => {
+			let total = 0
+			for (const arr of arrs) total += Array.isArray(arr) ? arr.length : 1
+			chargeCopiedElements(total)
+			return builtins.arrayConcat(...arrs)
+		},
+		arrayFlat: (arr: any) => {
+			if (Array.isArray(arr)) {
+				let total = 0
+				for (const item of arr) total += Array.isArray(item) ? item.length : 1
+				chargeCopiedElements(total)
+			}
+			return builtins.arrayFlat(arr)
+		},
 	})
 
-	// Per-evaluation execution budget
-	let operations = 0
-	let callDepth = 0
-	const tickOperation = () => {
-		if (++operations > maxOperations)
-			throw new ExpressionBudgetError('Expression evaluation exceeded the maximum number of operations')
+	// Expand a spread argument into its items, charging each copied item against the budget
+	const spreadMetered = (value: any): any[] => {
+		const items = spreadIterable(value)
+		chargeCopiedElements(items.length)
+		return items
 	}
 
 	const rootEnv = new Environment(null)
@@ -442,7 +489,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const args: any[] = []
 				for (const arg of node.arguments) {
 					if (arg.type === 'SpreadElement') {
-						for (const item of spreadIterable(evalNode(arg.argument, env))) args.push(item)
+						for (const item of spreadMetered(evalNode(arg.argument, env))) args.push(item)
 					} else {
 						args.push(evalNode(arg, env))
 					}
@@ -506,7 +553,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				for (const elm of node.elements) {
 					if (!elm) continue // holes (`[1, , 3]`)
 					if (elm.type === 'SpreadElement') {
-						for (const item of spreadIterable(evalNode(elm.argument, env))) vals.push(item)
+						for (const item of spreadMetered(evalNode(elm.argument, env))) vals.push(item)
 					} else {
 						vals.push(evalNode(elm, env))
 					}
@@ -541,7 +588,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						// Uses direct assignment of own keys (not Object.assign) so it cannot trigger prototype pollution.
 						const source = evalNode(prop.argument, env)
 						if (source != null) {
-							for (const sourceKey of Object.keys(source)) {
+							const sourceKeys = Object.keys(source)
+							chargeCopiedElements(sourceKeys.length)
+							for (const sourceKey of sourceKeys) {
 								if (!BANNED_PROPS.has(sourceKey)) obj[sourceKey] = source[sourceKey]
 							}
 						}

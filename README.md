@@ -50,6 +50,8 @@ ResolveExpression(node, getVariable, ExpressionFunctions, {
 })
 ```
 
+Every 100 elements copied by a spread, `arrayConcat` or `arrayFlat` also count as one operation.
+
 ## API
 
 - `ParseExpression(expression)` — parse + validate a string into an AST node (`SomeExpressionNode`). Throws on invalid syntax.
