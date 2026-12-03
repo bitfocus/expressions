@@ -24,6 +24,10 @@ export const BANNED_PROPS = new Set([
 // checks can pass a much lower limit.
 export const DEFAULT_MAX_OPERATIONS = 50_000
 export const DEFAULT_MAX_CALL_DEPTH = 250
+// Every N elements copied by a spread, or walked when a builtin/coercion traverses a value, count as one
+// operation. Stops doubling loops allocating unbounded memory, and `a = [a, a]` loops costing 2^n to walk. 100 is a rough pick: about the CPU cost of a loop iteration, and allows ~3k
+// element arrays to be built by appending in a loop at the default budget.
+const ELEMENTS_PER_OPERATION = 100
 
 export interface ResolveExpressionOptions {
 	/** The value to substitute when a variable is undefined */
@@ -57,7 +61,10 @@ export interface ResolveExpressionOptions {
 	 */
 	oscillate?: OscillateClock
 
-	/** Maximum number of loop iterations + function calls before aborting (default DEFAULT_MAX_OPERATIONS) */
+	/**
+	 * Maximum number of loop iterations + function calls before aborting (default DEFAULT_MAX_OPERATIONS).
+	 * Every 100 elements copied by a spread, or walked when a builtin or coercion reads a nested value, also count as one operation.
+	 */
 	maxOperations?: number
 	/** Maximum closure call-stack depth before aborting (default DEFAULT_MAX_CALL_DEPTH) */
 	maxCallDepth?: number
@@ -165,21 +172,67 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	const blinkOption = options.blink
 	const oscillateOption = options.oscillate
 
+	// Per-evaluation execution budget
+	let operations = 0
+	let callDepth = 0
+	// Copied elements not yet charged as a whole operation, so small spreads add up rather than each
+	// rounding up to a full operation
+	let pendingCopiedElements = 0
+	const checkOperations = () => {
+		if (operations > maxOperations)
+			throw new ExpressionBudgetError('Expression evaluation exceeded the maximum number of operations')
+	}
+	const tickOperation = () => {
+		operations++
+		checkOperations()
+	}
+	// Charge `count` elements. Called before the work is done, so over-budget work never starts.
+	const chargeElements = (count: number) => {
+		pendingCopiedElements += count
+		operations += Math.floor(pendingCopiedElements / ELEMENTS_PER_OPERATION)
+		pendingCopiedElements %= ELEMENTS_PER_OPERATION
+		checkOperations()
+	}
+
+	// Charge for walking every nested element of `value`, as a full traversal (jsonstringify, String(), ...)
+	// would. Shared subtrees are charged each time they are reached, and a cycle runs out of budget.
+	// Returns true if `target` is inside. Iterative (explicit stack) so a deeply nested value exhausts the
+	// operation budget rather than the native call stack.
+	const chargeWalk = (value: any, target?: object): boolean => {
+		if (value === null || typeof value !== 'object') return false
+		const stack: object[] = [value]
+		while (stack.length > 0) {
+			const node = stack.pop() as any
+			if (node === target) return true
+			const children: any[] = Array.isArray(node) ? node : Object.values(node)
+			chargeElements(children.length)
+			for (const child of children) {
+				if (child !== null && typeof child === 'object') stack.push(child)
+			}
+		}
+		return false
+	}
+
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
 	const functions = Object.assign(Object.create(null), createExpressionFunctions(options.defaultTimezone), {
-		getVariable: options.getVariableValue,
+		// Cloned like `$(...)`, so an expression can't mutate the host's stored value. Charge for walking it
+		// first, so repeatedly fetching a large host value in a loop can't clone unbounded data for free.
+		getVariable: (variableIdOrLabel: string, name?: string) => {
+			const value = options.getVariableValue(variableIdOrLabel, name)
+			chargeWalk(value)
+			return structuredClone(value)
+		},
 		parseVariables: options.parseVariables || generateUnsupportedFallback('parseVariables'),
 		blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
 		oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
 	})
 
-	// Per-evaluation execution budget
-	let operations = 0
-	let callDepth = 0
-	const tickOperation = () => {
-		if (++operations > maxOperations)
-			throw new ExpressionBudgetError('Expression evaluation exceeded the maximum number of operations')
+	// Expand a spread argument into its items, charging each copied item against the budget
+	const spreadMetered = (value: any): any[] => {
+		const items = spreadIterable(value)
+		chargeElements(items.length)
+		return items
 	}
 
 	const rootEnv = new Environment(null)
@@ -188,9 +241,13 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 	// Resolve the property name of a MemberExpression, honouring `computed`.
 	// For non-computed access (`a.b`) the property is an Identifier name, not a value to evaluate.
 	const resolveMemberProperty = (node: any, env: Environment): any => {
-		if (node.computed) return evalNode(node.property, env)
-		if (node.property.type === 'Identifier') return node.property.name
-		return evalNode(node.property, env)
+		if (!node.computed && node.property.type === 'Identifier') return node.property.name
+		const property = evalNode(node.property, env)
+		chargeWalk(property)
+		// Coerce to a string key once here, so the banned-property guard, the enumerability check and the
+		// actual access all see the same key. A key (object or closure) whose `toString` returns a different
+		// value on each call could otherwise pass the guards as `'x'` but read/write `constructor` or a gap index.
+		return String(property)
 	}
 
 	// Build a closure (arrow function) value: a real JS function so it can also be passed to builtins.
@@ -356,6 +413,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				if (!node.prefix) throw new Error('Unexpected Unary non-prefix')
 
 				const arg = evalNode(node.argument, env)
+				if (node.operator !== '!') chargeWalk(arg)
 
 				switch (node.operator) {
 					case '-':
@@ -374,6 +432,10 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'BinaryExpression': {
 				const left = evalNode(node.left, env)
 				const right = evalNode(node.right, env)
+				if (node.operator !== '===' && node.operator !== '!==') {
+					chargeWalk(left)
+					chargeWalk(right)
+				}
 				switch (node.operator) {
 					case '+':
 						return applyAddition(left, right, options.stringConcatenation)
@@ -442,7 +504,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const args: any[] = []
 				for (const arg of node.arguments) {
 					if (arg.type === 'SpreadElement') {
-						args.push(...spreadIterable(evalNode(arg.argument, env)))
+						for (const item of spreadMetered(evalNode(arg.argument, env))) args.push(item)
 					} else {
 						args.push(evalNode(arg, env))
 					}
@@ -452,6 +514,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const scoped = env.has(name) ? env.get(name) : undefined
 				const fn = typeof scoped === 'function' ? scoped : functions[name]
 				if (typeof fn !== 'function') throw new Error(`Unsupported function "${name}"`)
+				if (fn !== scoped) for (const arg of args) chargeWalk(arg) // builtins may traverse their args
 				return fn(...args)
 			}
 
@@ -461,6 +524,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'CompanionVariable': {
 				if (node.name === undefined) throw new Error('Missing variable identifier')
 				const value = options.getVariableValue(node.name)
+				chargeWalk(value) // charge before cloning, so a large value fetched in a loop isn't free
 				return structuredClone(value)
 			}
 
@@ -484,6 +548,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						if (expression) {
 							let value = evalNode(expression, env)
 							if (value === undefined) value = options.unknownVariableValue
+							chargeWalk(value)
 							result += String(value)
 						}
 						expressionIndex++
@@ -506,7 +571,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				for (const elm of node.elements) {
 					if (!elm) continue // holes (`[1, , 3]`)
 					if (elm.type === 'SpreadElement') {
-						vals.push(...spreadIterable(evalNode(elm.argument, env)))
+						for (const item of spreadMetered(evalNode(elm.argument, env))) vals.push(item)
 					} else {
 						vals.push(evalNode(elm, env))
 					}
@@ -541,7 +606,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 						// Uses direct assignment of own keys (not Object.assign) so it cannot trigger prototype pollution.
 						const source = evalNode(prop.argument, env)
 						if (source != null) {
-							for (const sourceKey of Object.keys(source)) {
+							const sourceKeys = Object.keys(source)
+							chargeElements(sourceKeys.length)
+							for (const sourceKey of sourceKeys) {
 								if (!BANNED_PROPS.has(sourceKey)) obj[sourceKey] = source[sourceKey]
 							}
 						}
@@ -553,7 +620,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					// Non-computed identifier keys (`{ a: 1 }`, `{ a }`) are literal property names, not variable lookups
 					let key
 					if (prop.computed) {
-						key = evalNode(prop.key, env)
+						const rawKey = evalNode(prop.key, env)
+						chargeWalk(rawKey)
+						key = String(rawKey) // once, so the guard below and the write see the same key
 					} else if (prop.key.type === 'Identifier') {
 						key = prop.key.name
 					} else {
@@ -587,9 +656,12 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 
 			case 'AssignmentExpression': {
 				const rightValue = evalNode(node.right, env)
+				const coerces = !['=', '||=', '&&=', '??='].includes(node.operator)
+				if (coerces) chargeWalk(rightValue)
 
 				const left = node.left
 				if (left.type === 'Identifier') {
+					if (coerces) chargeWalk(env.get(left.name))
 					const newValue = mutateValueForAssignment(node.operator, env.get(left.name), rightValue)
 					env.assign(left.name, newValue)
 					return newValue
@@ -598,7 +670,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					const property = resolveMemberProperty(left, env)
 					assertAssignableMember(object, property, 'Assignment to property')
 
+					if (coerces) chargeWalk(object[property])
 					const newValue = mutateValueForAssignment(node.operator, object[property], rightValue)
+					if (chargeWalk(newValue, object)) throw new Error('Assignment would create a circular reference')
 
 					object[property] = newValue
 					return newValue
@@ -611,6 +685,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				const arg = node.argument
 				if (arg.type === 'Identifier') {
 					const delta = node.operator === '++' ? 1 : -1
+					chargeWalk(env.get(arg.name))
 					const oldValue = Number(env.get(arg.name))
 					const newValue = oldValue + delta
 					env.assign(arg.name, newValue)
@@ -619,6 +694,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 					const object = evalNode(arg.object, env)
 					const property = resolveMemberProperty(arg, env)
 					assertAssignableMember(object, property, 'Update of property')
+					chargeWalk(object[property])
 
 					switch (node.operator) {
 						case '++':
@@ -638,7 +714,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 		}
 	}
 
-	return evalNode(node, rootEnv)
+	const result = evalNode(node, rootEnv)
+	chargeWalk(result) // the host will likely serialise it
+	return result
 }
 
 /**
@@ -652,13 +730,17 @@ function isArrayIndex(key: any): boolean {
 
 /**
  * Guard a member write (`obj.x = ...`, `++obj.x`): reject prototype-related keys, and restrict arrays
- * to integer-index assignment so writes match the (own-enumerable, index-only) read model.
+ * to integer-index assignment (overwrite or append) so writes match the (own-enumerable, index-only) read model.
  * `action` is e.g. "Assignment to property" / "Update of property".
  */
 function assertAssignableMember(object: any, property: any, action: string): void {
 	if (BANNED_PROPS.has(String(property))) throw new Error(`${action} "${property}" is not allowed`)
-	if (Array.isArray(object) && !isArrayIndex(property))
-		throw new Error(`${action} "${property}" on an array is not allowed`)
+	if (Array.isArray(object)) {
+		if (!isArrayIndex(property)) throw new Error(`${action} "${property}" on an array is not allowed`)
+		// No gaps: `a[4294967294] = 1` would make a 4-billion-long sparse array in one operation
+		if (Number(property) > object.length)
+			throw new Error(`${action} "${property}" beyond the end of the array is not allowed`)
+	}
 }
 
 /**

@@ -641,6 +641,13 @@ describe('resolver', function () {
 			expect(result).toBe('1234')
 		})
 
+		it('spreads an array too large to pass as call arguments into an array literal', () => {
+			// Copying via `push(...items)` overflows the call stack for arrays of ~100k+ elements
+			const big = new Array(300_000).fill(1)
+			const getBig = (variableId: string): any => (variableId === 'my:big' ? big : undefined)
+			expect(resolve(parse('length([0, ...$(my:big)])'), getBig)).toBe(300_001)
+		})
+
 		it('throws when spreading a non-iterable value', () => {
 			expect(() => resolve(parse('[...5]'), defaultGetValue)).toThrow(/not iterable/)
 			expect(() => resolve(parse('[...null]'), defaultGetValue)).toThrow(/null or undefined/)

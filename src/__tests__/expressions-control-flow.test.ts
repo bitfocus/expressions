@@ -281,3 +281,131 @@ describe('budget boundaries (stupidly low limits)', () => {
 		expect(runWithOptions(expr, { maxOperations: 5 })).toBe(5)
 	})
 })
+
+describe('spread elements are charged against the operation budget', () => {
+	const OPS = /maximum number of operations/
+
+	it('aborts exponential growth via array spread inside a loop', () => {
+		// Each iteration doubles `a`; without charging the copies this allocates ~2^40 elements in 40 operations
+		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = [...a, ...a] }; 0')).toThrow(OPS)
+	})
+
+	it('aborts exponential growth via spread call arguments', () => {
+		// (a lower limit, as V8's own argument-count limit would otherwise trip first)
+		expect(() =>
+			runWithOptions('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayConcat(...a, ...a) }; 0', {
+				maxOperations: 1000,
+			})
+		).toThrow(OPS)
+	})
+
+	it('aborts exponential growth via arrayConcat and arrayFlat', () => {
+		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayConcat(a, a) }; 0')).toThrow(OPS)
+		expect(() => run('let a = [1]; for (let i = 0; i < 40; i++) { a = arrayFlat([a, a]) }; 0')).toThrow(OPS)
+	})
+
+	it('charges 1 operation per 100 elements, accumulating across spreads', () => {
+		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
+		expect(runWithOptions(`let b = [...${hundred}]; 0`, { maxOperations: 1 })).toBe(0)
+		expect(() => runWithOptions(`let b = [...${hundred}]; 0`, { maxOperations: 0 })).toThrow(OPS)
+		expect(() => runWithOptions(`let b = [...${hundred}, ...[1]]; 0`, { maxOperations: 0 })).toThrow(OPS)
+		// Small spreads add up instead of each costing a whole operation
+		expect(runWithOptions('[...[1, 2], ...[3]]', { maxOperations: 0 })).toEqual([1, 2, 3])
+		expect(runWithOptions('max(...[1, 2, 3])', { maxOperations: 0 })).toBe(3)
+		expect(runWithOptions('({ ...{ a: 1 }, ...{ b: 2 } })', { maxOperations: 0 })).toEqual({ a: 1, b: 2 })
+	})
+
+	it('charges object spread by key count', () => {
+		const hundredKeys = '{' + Array.from({ length: 100 }, (_, i) => `k${i}: ${i}`).join(',') + '}'
+		expect(runWithOptions(`let o = { ...${hundredKeys} }; 0`, { maxOperations: 1 })).toBe(0)
+		expect(() => runWithOptions(`let o = { ...${hundredKeys} }; 0`, { maxOperations: 0 })).toThrow(OPS)
+	})
+
+	it('charges builtins for walking their arguments', () => {
+		const hundred = '[' + Array.from({ length: 100 }, (_, i) => i).join(',') + ']'
+		expect(runWithOptions(`length(${hundred})`, { maxOperations: 1 })).toBe(100)
+		expect(() => runWithOptions(`length(${hundred})`, { maxOperations: 0 })).toThrow(OPS)
+		expect(() => runWithOptions(`length([${hundred}])`, { maxOperations: 0 })).toThrow(OPS)
+	})
+
+	it('still allows building a moderately sized array by appending in a loop', () => {
+		expect(run('let out = []; for (let i = 0; i < 1000; i++) { out = [...out, i] }; length(out)')).toBe(1000)
+	})
+})
+
+describe('shared nested structures', () => {
+	const OPS = /maximum number of operations/
+	// `a` holds the previous `a` twice: cheap to build, but 2^40 nodes to walk
+	const DAG = 'let a = [1]; for (let i = 0; i < 40; i++) { a = [a, a] };'
+
+	it('building one is fine', () => {
+		expect(run(`${DAG} 0`)).toBe(0)
+	})
+
+	it.each([
+		['jsonstringify', 'jsonstringify(a)'],
+		['jsonpath', "jsonpath(a, '$..*')"],
+		['join', 'join(a)'],
+		['template literal', '`${a}`'],
+		['arithmetic', 'a + 1'],
+		['comparison', "a == 'x'"],
+		['member key', 'let o = {}; o[a]'],
+		['computed object key', '({ [a]: 1 })'],
+		['update', 'let b = a; b++'],
+		['returning it', 'a'],
+	])('walking it via %s runs out of budget', (_name, expr) => {
+		expect(() => run(`${DAG} ${expr}`)).toThrow(OPS)
+	})
+
+	it('identity comparison does not walk it', () => {
+		expect(run(`${DAG} a === a`)).toBe(true)
+	})
+})
+
+describe('deeply nested values do not overflow the native stack', () => {
+	it('walking a deep single-child chain completes instead of throwing a RangeError', () => {
+		// 20000-deep nesting is only ~20200 operations (under the default budget), but a recursive walk of
+		// the result would throw "Maximum call stack size exceeded" first. The iterative walk completes.
+		const result = run('let a = 0; for (let i = 0; i < 20000; i++) { a = [a] }; a')
+		expect(Array.isArray(result)).toBe(true)
+	})
+})
+
+describe('circular references', () => {
+	it('blocks assigning an object into itself', () => {
+		expect(() => run('let o = {}; o.self = o')).toThrow(/circular reference/)
+		expect(() => run('let a = []; a[0] = a')).toThrow(/circular reference/)
+	})
+
+	it('blocks indirect cycles', () => {
+		expect(() => run('let a = {}; let b = { a }; a.b = b')).toThrow(/circular reference/)
+	})
+
+	it('allows sharing without a cycle', () => {
+		expect(run('let c = { x: 1 }; let o = {}; o.a = c; o.b = c; o')).toEqual({ a: { x: 1 }, b: { x: 1 } })
+	})
+})
+
+describe('fetching a large variable repeatedly is charged', () => {
+	const OPS = /maximum number of operations/
+	const big = Array.from({ length: 5000 }, (_, i) => i)
+	const withBig = (expr: string, maxOperations?: number): any =>
+		ResolveExpression(ParseExpression(expr), {
+			unknownVariableValue: '$NA',
+			getVariableValue: () => big,
+			parseVariables: null,
+			...(maxOperations === undefined ? {} : { maxOperations }),
+		})
+
+	it('getVariable() cloning a large value in a loop runs out of budget', () => {
+		expect(() => withBig('let a = 0; for (let i = 0; i < 50000; i++) { a = getVariable("my", "big") }; 0')).toThrow(OPS)
+	})
+
+	it('$() cloning a large value in a loop runs out of budget', () => {
+		expect(() => withBig('let a = 0; for (let i = 0; i < 50000; i++) { a = $(my:big) }; 0')).toThrow(OPS)
+	})
+
+	it('a single fetch of a moderate value is fine', () => {
+		expect(withBig('length($(my:big))')).toBe(5000)
+	})
+})
