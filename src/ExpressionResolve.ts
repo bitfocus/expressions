@@ -701,13 +701,17 @@ function isArrayIndex(key: any): boolean {
 
 /**
  * Guard a member write (`obj.x = ...`, `++obj.x`): reject prototype-related keys, and restrict arrays
- * to integer-index assignment so writes match the (own-enumerable, index-only) read model.
+ * to integer-index assignment (overwrite or append) so writes match the (own-enumerable, index-only) read model.
  * `action` is e.g. "Assignment to property" / "Update of property".
  */
 function assertAssignableMember(object: any, property: any, action: string): void {
 	if (BANNED_PROPS.has(String(property))) throw new Error(`${action} "${property}" is not allowed`)
-	if (Array.isArray(object) && !isArrayIndex(property))
-		throw new Error(`${action} "${property}" on an array is not allowed`)
+	if (Array.isArray(object)) {
+		if (!isArrayIndex(property)) throw new Error(`${action} "${property}" on an array is not allowed`)
+		// No gaps: `a[4294967294] = 1` would make a 4-billion-long sparse array in one operation
+		if (Number(property) > object.length)
+			throw new Error(`${action} "${property}" beyond the end of the array is not allowed`)
+	}
 }
 
 /**

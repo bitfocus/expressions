@@ -153,10 +153,16 @@ describe('expression sandbox', () => {
 			expect(evalResult('a = [1, 2, 3]; ++a.length').ok).toBe(false)
 		})
 
-		it('still allows integer index writes (incl. extending)', () => {
+		it('still allows integer index writes (incl. appending)', () => {
 			expect(evaluate('a = [1, 2, 3]; a[1] = 9; a')).toEqual([1, 9, 3])
-			expect(evaluate('a = [1, 2, 3]; a[5] = 9; a[5]')).toBe(9)
+			expect(evaluate('a = [1, 2, 3]; a[3] = 9; a')).toEqual([1, 2, 3, 9])
 			expect(evaluate('a = [1, 2, 3]; ++a[0]; a[0]')).toBe(2)
+		})
+
+		it('blocks index writes that would leave gaps (huge sparse arrays)', () => {
+			expect(() => evaluate('a = [1, 2, 3]; a[5] = 9')).toThrow(/beyond the end/)
+			expect(() => evaluate('a = []; a[4294967294] = 1')).toThrow(/beyond the end/)
+			expect(() => evaluate('a = []; a[10]++')).toThrow(/beyond the end/)
 		})
 
 		it('object property writes are unaffected (objects are key/value maps)', () => {
