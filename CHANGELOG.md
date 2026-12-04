@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/bitfocus/expressions/compare/v1.1.3...v1.2.0) (2026-12-04)
+
+
+### Features
+
+* builtins charge the operation budget for their own work ([#36](https://github.com/bitfocus/expressions/issues/36)) ([6495137](https://github.com/bitfocus/expressions/commit/649513740919465c0e4807746b7d61ee6f733501))
+
 ## [1.1.3](https://github.com/bitfocus/expressions/compare/v1.1.2...v1.1.3) (2026-12-03)
 
 
