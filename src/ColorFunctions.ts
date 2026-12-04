@@ -9,6 +9,8 @@ import { colord, extend, type AnyColor, type Colord } from 'colord-for-expressio
 import labPlugin from 'colord-for-expressions/plugins/lab'
 import mixPlugin from 'colord-for-expressions/plugins/mix'
 import namesPlugin from 'colord-for-expressions/plugins/names'
+import { chargeCoercion, chargeText, type ExpressionContext } from './Budget.js'
+import type { BuiltinFunction } from './ExpressionFunctions.js'
 
 // `names` adds the CSS colour keywords ('red', 'rebeccapurple'), and `mix` backs colorMix() - which
 // interpolates in CIE Lab, so `lab` has to be loaded too even though no Lab function is exposed here.
@@ -20,7 +22,8 @@ extend([namesPlugin, mixPlugin, labPlugin])
  * `percentScale` is what 100% means for that channel. Anything unparseable gives null so each caller
  * can pick its own fallback. Out-of-range values are left to colord, which clamps them (and wraps hues).
  */
-function parseChannel(value: unknown, percentScale: number): number | null {
+function parseChannel(ctx: ExpressionContext, value: unknown, percentScale: number): number | null {
+	chargeCoercion(ctx, value)
 	if (typeof value === 'string' && value.trim().endsWith('%')) {
 		const percent = Number(value.trim().slice(0, -1))
 		return Number.isFinite(percent) ? (percent / 100) * percentScale : null
@@ -37,14 +40,14 @@ function parseChannel(value: unknown, percentScale: number): number | null {
 }
 
 /** A garbled channel falls back to 0, so it drops out rather than invalidating the whole colour. */
-function channel(value: unknown, percentScale: number): number {
-	return parseChannel(value, percentScale) ?? 0
+function channel(ctx: ExpressionContext, value: unknown, percentScale: number): number {
+	return parseChannel(ctx, value, percentScale) ?? 0
 }
 
 /** Alpha follows CSS in being a 0-1 fraction, and is fully opaque when omitted or unparseable. */
-function alphaChannel(value: unknown): number {
+function alphaChannel(ctx: ExpressionContext, value: unknown): number {
 	if (value === undefined || value === null) return 1
-	return parseChannel(value, 1) ?? 1
+	return parseChannel(ctx, value, 1) ?? 1
 }
 
 /**
@@ -63,7 +66,8 @@ function colorFromNumber(value: number): Colord | null {
  * (`'#f00'`, `'rgb(255 0 0)'`, `'hsl(0, 100%, 50%)'`, `'red'`), a 24-bit number, or a component object
  * as returned by the `colorTo*` functions. Returns null when the value is not a colour.
  */
-function toColor(value: unknown): Colord | null {
+function toColor(ctx: ExpressionContext, value: unknown): Colord | null {
+	chargeText(ctx, value)
 	if (typeof value === 'number') return colorFromNumber(value)
 	if (typeof value !== 'string' && (typeof value !== 'object' || value === null || Array.isArray(value))) return null
 
@@ -93,27 +97,27 @@ function toRgbString(color: Colord): string {
  * a colour - and reads the same as the equivalent literal typed inside a string.
  */
 function buildColorFunction(
-	fromChannels: (args: any[]) => AnyColor,
+	fromChannels: (ctx: ExpressionContext, args: any[]) => AnyColor,
 	format: (color: Colord) => string
-): (...args: any[]) => string | null {
-	return (...args) => {
+): BuiltinFunction {
+	return (ctx, ...args) => {
 		if (args.length === 1) {
-			const color = toColor(args[0])
+			const color = toColor(ctx, args[0])
 			return color ? format(color) : null
 		}
 
 		// Otherwise every channel of the model has to be there; a short call is a mistake, not a colour
 		if (args.length < 3) return null
 
-		const color = colord(fromChannels(args))
+		const color = colord(fromChannels(ctx, args))
 		return color.isValid() ? format(color) : null
 	}
 }
 
 /** Build one of the `colorTo*` functions, which decompose a colour into its channels. */
-function buildColorConverter<T>(convert: (color: Colord) => T): (value: any) => T | null {
-	return (value) => {
-		const color = toColor(value)
+function buildColorConverter<T>(convert: (color: Colord) => T): BuiltinFunction {
+	return (ctx, value): T | null => {
+		const color = toColor(ctx, value)
 		return color ? convert(color) : null
 	}
 }
@@ -124,11 +128,11 @@ function buildColorConverter<T>(convert: (color: Colord) => T): (value: any) => 
  * consumer can read.
  */
 function buildColorManipulator(
-	manipulate: (color: Colord, ...args: any[]) => Colord
-): (...args: any[]) => string | null {
-	return (value, ...args) => {
-		const color = toColor(value)
-		return color ? toRgbString(manipulate(color, ...args)) : null
+	manipulate: (ctx: ExpressionContext, color: Colord, ...args: any[]) => Colord
+): BuiltinFunction {
+	return (ctx, value, ...args): string | null => {
+		const color = toColor(ctx, value)
+		return color ? toRgbString(manipulate(ctx, color, ...args)) : null
 	}
 }
 
@@ -154,18 +158,33 @@ const DEFAULT_MIX_RATIO = 0.5
  * CSS colour keywords), a 24-bit `0xRRGGBB` number, or a channel object from one of the `colorTo*`
  * functions. Values that are not colours give null.
  */
-export const COLOR_FUNCTIONS: Record<string, (...args: any[]) => any> = {
+export const COLOR_FUNCTIONS: Record<string, BuiltinFunction> = {
 	// Producing colour strings
 	rgb: buildColorFunction(
-		([r, g, b, a]) => ({ r: channel(r, 255), g: channel(g, 255), b: channel(b, 255), a: alphaChannel(a) }),
+		(ctx, [r, g, b, a]) => ({
+			r: channel(ctx, r, 255),
+			g: channel(ctx, g, 255),
+			b: channel(ctx, b, 255),
+			a: alphaChannel(ctx, a),
+		}),
 		toRgbString
 	),
 	hsl: buildColorFunction(
-		([h, s, l, a]) => ({ h: channel(h, 360), s: channel(s, 100), l: channel(l, 100), a: alphaChannel(a) }),
+		(ctx, [h, s, l, a]) => ({
+			h: channel(ctx, h, 360),
+			s: channel(ctx, s, 100),
+			l: channel(ctx, l, 100),
+			a: alphaChannel(ctx, a),
+		}),
 		(color) => color.toHslString()
 	),
 	hsv: buildColorFunction(
-		([h, s, v, a]) => ({ h: channel(h, 360), s: channel(s, 100), v: channel(v, 100), a: alphaChannel(a) }),
+		(ctx, [h, s, v, a]) => ({
+			h: channel(ctx, h, 360),
+			s: channel(ctx, s, 100),
+			v: channel(ctx, v, 100),
+			a: alphaChannel(ctx, a),
+		}),
 		toRgbString
 	),
 
@@ -174,25 +193,27 @@ export const COLOR_FUNCTIONS: Record<string, (...args: any[]) => any> = {
 	colorToHsl: buildColorConverter((color) => color.toHsl()),
 	colorToHsv: buildColorConverter((color) => color.toHsv()),
 	colorToHex: buildColorConverter((color) => color.toHex()),
-	isColor: (value) => toColor(value) !== null,
+	isColor: (ctx, value) => toColor(ctx, value) !== null,
 
 	// Manipulating colours
-	colorAlpha: buildColorManipulator((color, a) => color.alpha(alphaChannel(a))),
-	colorLighten: buildColorManipulator((color, amount) =>
-		color.lighten(parseChannel(amount, 1) ?? DEFAULT_ADJUST_AMOUNT)
+	colorAlpha: buildColorManipulator((ctx, color, a) => color.alpha(alphaChannel(ctx, a))),
+	colorLighten: buildColorManipulator((ctx, color, amount) =>
+		color.lighten(parseChannel(ctx, amount, 1) ?? DEFAULT_ADJUST_AMOUNT)
 	),
-	colorDarken: buildColorManipulator((color, amount) => color.darken(parseChannel(amount, 1) ?? DEFAULT_ADJUST_AMOUNT)),
+	colorDarken: buildColorManipulator((ctx, color, amount) =>
+		color.darken(parseChannel(ctx, amount, 1) ?? DEFAULT_ADJUST_AMOUNT)
+	),
 	// A negative amount desaturates
-	colorSaturate: buildColorManipulator((color, amount) =>
-		color.saturate(parseChannel(amount, 1) ?? DEFAULT_ADJUST_AMOUNT)
+	colorSaturate: buildColorManipulator((ctx, color, amount) =>
+		color.saturate(parseChannel(ctx, amount, 1) ?? DEFAULT_ADJUST_AMOUNT)
 	),
-	colorInvert: buildColorManipulator((color) => color.invert()),
-	colorMix: (a, b, ratio) => {
-		const from = toColor(a)
-		const to = toColor(b)
+	colorInvert: buildColorManipulator((_ctx, color) => color.invert()),
+	colorMix: (ctx, a, b, ratio) => {
+		const from = toColor(ctx, a)
+		const to = toColor(ctx, b)
 		if (!from || !to) return null
 
-		return toRgbString(from.mix(to, parseChannel(ratio, 1) ?? DEFAULT_MIX_RATIO))
+		return toRgbString(from.mix(to, parseChannel(ctx, ratio, 1) ?? DEFAULT_MIX_RATIO))
 	},
 	/** Whether a colour is dark enough to want light text on top of it */
 	colorIsDark: buildColorConverter((color) => color.isDark()),

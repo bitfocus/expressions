@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { createExpressionFunctions } from '../ExpressionFunctions.js'
+import { createTestFunctions } from './test-functions.js'
 
-const ExpressionFunctions = createExpressionFunctions(undefined)
+const ExpressionFunctions = createTestFunctions(undefined)
 
 describe('functions', () => {
 	describe('general', () => {
@@ -879,7 +879,7 @@ describe('functions', () => {
 			}).format(new Date(ts))
 
 			// An injected default locale applies when no locale argument is given
-			const french = createExpressionFunctions(undefined, 'fr')
+			const french = createTestFunctions(undefined, 'fr')
 			expect(french.dateFormat(ts, 'dddd', 'UTC')).toBe('samedi')
 			expect(french.dateFormat(ts, 'MMMM', 'UTC')).toBe('juin')
 
@@ -888,7 +888,7 @@ describe('functions', () => {
 
 			// Supplied as a getter, it is re-read rather than captured once
 			let current: string | undefined = 'fr'
-			const dynamic = createExpressionFunctions(undefined, () => current)
+			const dynamic = createTestFunctions(undefined, () => current)
 			expect(dynamic.dateFormat(ts, 'dddd', 'UTC')).toBe('samedi')
 			current = 'de'
 			expect(dynamic.dateFormat(ts, 'dddd', 'UTC')).toBe('Samstag')
@@ -897,12 +897,10 @@ describe('functions', () => {
 			// setting of its own can simply not pass one
 			current = undefined
 			expect(dynamic.dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
-			expect(createExpressionFunctions(undefined).dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
-			expect(createExpressionFunctions(undefined, '').dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
-			expect(createExpressionFunctions(undefined, 'xx').dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
-			expect(createExpressionFunctions(undefined, 'not a locale').dateFormat(ts, 'dddd', 'UTC')).toBe(
-				runtimeDefaultWeekday
-			)
+			expect(createTestFunctions(undefined).dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
+			expect(createTestFunctions(undefined, '').dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
+			expect(createTestFunctions(undefined, 'xx').dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
+			expect(createTestFunctions(undefined, 'not a locale').dateFormat(ts, 'dddd', 'UTC')).toBe(runtimeDefaultWeekday)
 		})
 
 		it('dateAdd', () => {
@@ -1153,16 +1151,16 @@ describe('functions', () => {
 		const ts = new Date('2024-06-15T12:00:00Z').getTime()
 
 		it('date functions use the factory default timezone when no explicit tz is given', () => {
-			const utcFns = createExpressionFunctions('UTC')
+			const utcFns = createTestFunctions('UTC')
 			expect(utcFns.dateHour(ts)).toBe(12)
 
-			const nyFns = createExpressionFunctions('America/New_York')
+			const nyFns = createTestFunctions('America/New_York')
 			expect(nyFns.dateHour(ts)).toBe(8) // UTC-4 in summer
 			expect(nyFns.dateFormat(ts, 'HH:mm')).toBe('08:00')
 		})
 
 		it('dateAdd keeps calendar math in the factory timezone across a DST boundary', () => {
-			const nyFns = createExpressionFunctions('America/New_York')
+			const nyFns = createTestFunctions('America/New_York')
 			// 2026-03-07 18:00 EST (UTC-5) is the evening before spring-forward.
 			const before = new Date('2026-03-07T23:00:00Z').getTime()
 			// Adding one calendar day must hold the 18:00 wall-clock time, landing on 18:00 EDT (UTC-4)
@@ -1176,14 +1174,14 @@ describe('functions', () => {
 		})
 
 		it('an explicit tz argument overrides the factory default', () => {
-			const nyFns = createExpressionFunctions('America/New_York')
+			const nyFns = createTestFunctions('America/New_York')
 			// Explicit UTC wins over the New York default
 			expect(nyFns.dateHour(ts, 'UTC')).toBe(12)
 		})
 
 		it('accepts the default timezone as a getter, calling it only on fallback', () => {
 			let calls = 0
-			const fns = createExpressionFunctions(() => {
+			const fns = createTestFunctions(() => {
 				calls++
 				return 'America/New_York'
 			})
@@ -1198,8 +1196,8 @@ describe('functions', () => {
 		})
 
 		it('reuses the shared static functions but rebuilds the date functions per call', () => {
-			const a = createExpressionFunctions('UTC')
-			const b = createExpressionFunctions('Europe/Berlin')
+			const a = createTestFunctions('UTC')
+			const b = createTestFunctions('Europe/Berlin')
 
 			// Timezone-independent functions are built once and shared across every call
 			expect(a.round).toBe(b.round)

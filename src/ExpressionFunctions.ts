@@ -1,5 +1,13 @@
 import { JSONPath } from 'jsonpath-plus'
 import { countGraphemes } from 'unicode-segmenter/grapheme'
+import {
+	chargeCoercion,
+	chargeCopy,
+	chargeText,
+	chargeWalk,
+	UNLIMITED_CONTEXT,
+	type ExpressionContext,
+} from './Budget.js'
 import { COLOR_FUNCTIONS } from './ColorFunctions.js'
 import { getZonedDateParts, zonedTimeToUtc, type ZonedDateParts } from './Timezone.js'
 import { msToStamp, pad } from './Util.js'
@@ -10,9 +18,13 @@ import { msToStamp, pad } from './Util.js'
  * would take it down. The coercions below degrade instead, to '' / NaN / null / undefined.
  */
 
-/** Never throws: values with no usable `toString` (`{ toString: 5 }`, a null-prototype object) give ''. */
-function toString(v: any): string {
+/**
+ * Never throws: values with no usable `toString` (`{ toString: 5 }`, a null-prototype object) give ''.
+ * Charges the text's length, so every builtin pays for the text it is given.
+ */
+function toString(ctx: ExpressionContext, v: any): string {
 	if (v === undefined) return ''
+	chargeCoercion(ctx, v)
 	if (typeof v === 'string') return v
 	try {
 		return String(v)
@@ -22,7 +34,8 @@ function toString(v: any): string {
 }
 
 /** Never throws: anything without a numeric form gives NaN, which the `Math` builtins propagate. */
-function toNumber(v: any): number {
+function toNumber(ctx: ExpressionContext, v: any): number {
+	chargeCoercion(ctx, v)
 	try {
 		return Number(v)
 	} catch (_e) {
@@ -31,15 +44,20 @@ function toNumber(v: any): number {
 }
 
 /** As `toNumber`, but keeps `undefined` - an omitted slice end or search offset means "not given". */
-function toOptionalNumber(v: any): number | undefined {
-	return v === undefined ? undefined : toNumber(v)
+function toOptionalNumber(ctx: ExpressionContext, v: any): number | undefined {
+	return v === undefined ? undefined : toNumber(ctx, v)
 }
 
 /** `Math.max`/`Math.min` over the arguments, coercing safely. Matches them for NaN and for an empty list. */
-function pickNumeric(args: any[], pick: (a: number, b: number) => number, identity: number): number {
+function pickNumeric(
+	ctx: ExpressionContext,
+	args: any[],
+	pick: (a: number, b: number) => number,
+	identity: number
+): number {
 	let result = identity
 	for (const arg of args) {
-		const num = toNumber(arg)
+		const num = toNumber(ctx, arg)
 		if (Number.isNaN(num)) return NaN
 		result = pick(result, num)
 	}
@@ -47,19 +65,61 @@ function pickNumeric(args: any[], pick: (a: number, b: number) => number, identi
 }
 
 /** An encoding name, or the default - Buffer throws on one it doesn't know. */
-function toBufferEncoding(enc: any): BufferEncoding {
-	const name = toString(enc)
+function toBufferEncoding(ctx: ExpressionContext, enc: any): BufferEncoding {
+	const name = toString(ctx, enc)
 	return Buffer.isEncoding(name) ? name : 'latin1'
 }
 
 /** Apply a URI builtin, passing the input through when it raises a URIError (a lone surrogate, a stray %). */
-function applyUri(str: any, fn: (s: string) => string): string {
-	const input = toString(str)
+function applyUri(ctx: ExpressionContext, str: any, fn: (s: string) => string): string {
+	const input = toString(ctx, str)
 	try {
 		return fn(input)
 	} catch (_e) {
 		return input
 	}
+}
+
+/** Non-overlapping occurrences of `search` in `str`, as `replaceAll` counts them. */
+function countOccurrences(str: string, search: string): number {
+	if (search === '') return str.length + 1
+	let count = 0
+	for (let i = str.indexOf(search); i !== -1; i = str.indexOf(search, i + search.length)) count++
+	return count
+}
+
+/**
+ * Characters `str.replaceAll(search, replacement)` copies in for its replacements. With a string pattern,
+ * `$$` inserts `$`, `$&` the match, `` $` `` the text before the match and `$'` the text after it; anything
+ * else is literal. Counted before replacing, since `` $` `` and `$'` can make the result quadratic in size.
+ */
+function replacementLength(str: string, search: string, replacement: string): number {
+	let literal = 0
+	let matchCopies = 0
+	let prefixCopies = 0
+	let suffixCopies = 0
+	for (let i = 0; i < replacement.length; i++) {
+		const next = replacement[i] === '$' ? replacement[i + 1] : undefined
+		if (next === '$') literal++
+		else if (next === '&') matchCopies++
+		else if (next === '`') prefixCopies++
+		else if (next === "'") suffixCopies++
+		else {
+			literal++
+			continue
+		}
+		i++
+	}
+
+	let total = 0
+	const step = search.length || 1
+	for (let i = str.indexOf(search); i !== -1 && i <= str.length; i = str.indexOf(search, i + step)) {
+		total += literal + matchCopies * search.length
+		total += prefixCopies * i + suffixCopies * (str.length - i - search.length)
+		// An empty search also matches at the very end, which indexOf with a start past the end never reports
+		if (search === '' && i === str.length) break
+	}
+	return total
 }
 
 interface TimeOfDay {
@@ -74,13 +134,13 @@ interface TimeOfDay {
  * Parse a `HH:mm` or `HH:mm:ss` time-of-day, or null for anything else. Out-of-range components
  * (`25:00`, `12:99`) are kept as-is, for `Date` to roll over as it always has.
  */
-function parseTimeOfDay(v: any): TimeOfDay | null {
-	const parts = toString(v).trim().split(':')
+function parseTimeOfDay(ctx: ExpressionContext, v: any): TimeOfDay | null {
+	const parts = toString(ctx, v).trim().split(':')
 	if (parts.length !== 2 && parts.length !== 3) return null
 
-	const hours = toNumber(parts[0])
-	const minutes = toNumber(parts[1])
-	const seconds = parts.length === 3 ? toNumber(parts[2]) : 0
+	const hours = toNumber(ctx, parts[0])
+	const minutes = toNumber(ctx, parts[1])
+	const seconds = parts.length === 3 ? toNumber(ctx, parts[2]) : 0
 	if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) return null
 
 	return { hours, minutes, seconds, hasSeconds: parts.length === 3 }
@@ -90,8 +150,8 @@ function parseTimeOfDay(v: any): TimeOfDay | null {
  * One end of a `timeDiff`: a full date-time (anything containing a `T`), or a time-of-day against today.
  * Null if it is neither.
  */
-function toInstant(v: any): number | null {
-	const text = toString(v).trim()
+function toInstant(ctx: ExpressionContext, v: any): number | null {
+	const text = toString(ctx, v).trim()
 
 	if (text.includes('T')) {
 		const parsed = new Date(text)
@@ -99,7 +159,7 @@ function toInstant(v: any): number | null {
 		return isNaN(ts) ? null : ts
 	}
 
-	const time = parseTimeOfDay(text)
+	const time = parseTimeOfDay(ctx, text)
 	if (!time) return null
 
 	const date = new Date()
@@ -112,9 +172,13 @@ function toInstant(v: any): number | null {
  * Only a non-empty string can be a format; anything else uses the default rather than being stringified
  * into one `msToStamp` would reject. A malformed string format is still its error to report.
  */
-function toStampFormat(type: any, fallback: string): string {
+function toStampFormat(ctx: ExpressionContext, type: any, fallback: string): string {
+	chargeText(ctx, type)
 	return typeof type === 'string' && type ? type : fallback
 }
+
+/** A builtin: takes the evaluation context first, then the expression's arguments. */
+export type BuiltinFunction = (ctx: ExpressionContext, ...args: any[]) => any
 
 /** The shape of a callback argument, once `assertFunction` has vouched for it. */
 type ExpressionCallback = (...args: any[]) => any
@@ -123,7 +187,8 @@ function assertFunction(fn: unknown, name: string): asserts fn is ExpressionCall
 	if (typeof fn !== 'function') throw new Error(`${name}() requires a function as its callback argument`)
 }
 
-function toDate(v: any): Date | null {
+function toDate(ctx: ExpressionContext, v: any): Date | null {
+	chargeText(ctx, v)
 	let d: Date | undefined
 	if (v instanceof Date) d = v
 	else if (typeof v === 'number') d = new Date(v)
@@ -134,8 +199,8 @@ function toDate(v: any): Date | null {
 	return d && !isNaN(d.getTime()) ? d : null
 }
 
-function getDatePart(v: any, tz: string | undefined, key: keyof ZonedDateParts): number | null {
-	const d = toDate(v)
+function getDatePart(ctx: ExpressionContext, v: any, tz: string | undefined, key: keyof ZonedDateParts): number | null {
+	const d = toDate(ctx, v)
 	if (!d) return null
 	const parts = getZonedDateParts(d, tz)
 	return parts ? parts[key] : null
@@ -182,9 +247,9 @@ const localeDateNamesCache = new Map<string, LocaleDateNames>()
  * Rejecting unsupported tags here also bounds `localeDateNamesCache`: the locale can come from a variable,
  * so without this an expression could insert an entry per distinct junk string.
  */
-function resolveLocale(locale: any): string | undefined {
+function resolveLocale(ctx: ExpressionContext, locale: any): string | undefined {
 	if (locale === undefined || locale === null) return undefined
-	const str = toString(locale).trim()
+	const str = toString(ctx, locale).trim()
 	if (!str) return undefined
 
 	try {
@@ -253,7 +318,7 @@ let lastDefaultLocaleResolved: string | undefined
 function resolveDefaultLocale(raw: any): string | undefined {
 	if (raw !== lastDefaultLocaleRaw) {
 		lastDefaultLocaleRaw = raw
-		lastDefaultLocaleResolved = resolveLocale(raw)
+		lastDefaultLocaleResolved = resolveLocale(UNLIMITED_CONTEXT, raw)
 	}
 	return lastDefaultLocaleResolved
 }
@@ -265,9 +330,9 @@ function resolveDefaultLocale(raw: any): string | undefined {
  * the small set of timezone-dependent date functions (see buildDateFunctions) is rebuilt per evaluation,
  * since it closes over the per-call timezone getter.
  */
-const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
+const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 	// General operations
-	length: (v) => {
+	length: (ctx, v) => {
 		let len = 0
 		if (v === undefined || v === null) {
 			len = 0
@@ -279,6 +344,7 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 			len = v.toString().length
 		} else if (typeof v === 'string') {
 			// So we handle UTF graphemes correctly
+			chargeText(ctx, v)
 			len = countGraphemes(v)
 		} else if (v instanceof RegExp) {
 			len = v.toString().length
@@ -293,130 +359,151 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 
 	// Number operations
 	// TODO: round to fractionals, without fp issues
-	round: (v) => Math.round(toNumber(v)),
-	floor: (v) => Math.floor(toNumber(v)),
-	ceil: (v) => Math.ceil(toNumber(v)),
-	abs: (v) => Math.abs(toNumber(v)),
-	fromRadix: (v, radix) => parseInt(toString(v), toNumber(radix) || 10),
-	toRadix: (v, radix) => {
+	round: (ctx, v) => Math.round(toNumber(ctx, v)),
+	floor: (ctx, v) => Math.floor(toNumber(ctx, v)),
+	ceil: (ctx, v) => Math.ceil(toNumber(ctx, v)),
+	abs: (ctx, v) => Math.abs(toNumber(ctx, v)),
+	fromRadix: (ctx, v, radix) => parseInt(toString(ctx, v), toNumber(ctx, radix) || 10),
+	toRadix: (ctx, v, radix) => {
 		// Clamp the radix to the integer range supported by toString, to avoid a RangeError
-		const clamped = Math.min(36, Math.max(2, Math.floor(toNumber(radix)) || 10))
-		return toNumber(v).toString(clamped)
+		const clamped = Math.min(36, Math.max(2, Math.floor(toNumber(ctx, radix)) || 10))
+		return toNumber(ctx, v).toString(clamped)
 	},
 	// Clamp dp to the range supported by Number#toFixed, to avoid a RangeError
-	toFixed: (v, dp) => toNumber(v).toFixed(Math.min(100, Math.max(0, toNumber(dp) || 0))),
-	isNumber: (v) => {
+	toFixed: (ctx, v, dp) => toNumber(ctx, v).toFixed(Math.min(100, Math.max(0, toNumber(ctx, dp) || 0))),
+	isNumber: (ctx, v) => {
 		if (typeof v === 'number' || typeof v === 'bigint') return !Number.isNaN(v)
 		// Reject blank strings, which Number() would coerce to 0
+		chargeText(ctx, v)
 		if (typeof v === 'string') return v.trim() !== '' && !isNaN(Number(v))
 		return false
 	},
-	max: (...args) => pickNumeric(args, Math.max, -Infinity),
-	min: (...args) => pickNumeric(args, Math.min, Infinity),
-	randomInt: (min = 0, max = 10) => {
-		let low = toNumber(min)
-		let high = toNumber(max)
+	max: (ctx, ...args) => pickNumeric(ctx, args, Math.max, -Infinity),
+	min: (ctx, ...args) => pickNumeric(ctx, args, Math.min, Infinity),
+	randomInt: (ctx, min = 0, max = 10) => {
+		let low = toNumber(ctx, min)
+		let high = toNumber(ctx, max)
 		if (high < low) [low, high] = [high, low]
 		// Use floor over a [0, n+1) range so that min and max are as likely as interior values
 		return low + Math.floor(Math.random() * (high - low + 1))
 	},
-	log: (v, base) => (base === undefined ? Math.log(toNumber(v)) : Math.log(toNumber(v)) / Math.log(toNumber(base))),
-	log10: (v) => Math.log10(toNumber(v)),
-	exp: (v) => Math.exp(toNumber(v)),
-	sqrt: (v) => Math.sqrt(toNumber(v)),
-	cbrt: (v) => Math.cbrt(toNumber(v)),
-	pow: (base, exponent) => Math.pow(toNumber(base), toNumber(exponent)),
-	sin: (v) => Math.sin(toNumber(v)),
-	cos: (v) => Math.cos(toNumber(v)),
-	tan: (v) => Math.tan(toNumber(v)),
-	asin: (v) => Math.asin(toNumber(v)),
-	acos: (v) => Math.acos(toNumber(v)),
-	atan: (v) => Math.atan(toNumber(v)),
-	asinh: (v) => Math.asinh(toNumber(v)),
-	acosh: (v) => Math.acosh(toNumber(v)),
-	atanh: (v) => Math.atanh(toNumber(v)),
+	log: (ctx, v, base) =>
+		base === undefined ? Math.log(toNumber(ctx, v)) : Math.log(toNumber(ctx, v)) / Math.log(toNumber(ctx, base)),
+	log10: (ctx, v) => Math.log10(toNumber(ctx, v)),
+	exp: (ctx, v) => Math.exp(toNumber(ctx, v)),
+	sqrt: (ctx, v) => Math.sqrt(toNumber(ctx, v)),
+	cbrt: (ctx, v) => Math.cbrt(toNumber(ctx, v)),
+	pow: (ctx, base, exponent) => Math.pow(toNumber(ctx, base), toNumber(ctx, exponent)),
+	sin: (ctx, v) => Math.sin(toNumber(ctx, v)),
+	cos: (ctx, v) => Math.cos(toNumber(ctx, v)),
+	tan: (ctx, v) => Math.tan(toNumber(ctx, v)),
+	asin: (ctx, v) => Math.asin(toNumber(ctx, v)),
+	acos: (ctx, v) => Math.acos(toNumber(ctx, v)),
+	atan: (ctx, v) => Math.atan(toNumber(ctx, v)),
+	asinh: (ctx, v) => Math.asinh(toNumber(ctx, v)),
+	acosh: (ctx, v) => Math.acosh(toNumber(ctx, v)),
+	atanh: (ctx, v) => Math.atanh(toNumber(ctx, v)),
 
 	// String operations
-	trim: (v) => toString(v).trim(),
-	strlen: (v) => toString(v).length,
-	substr: (str, start, end) => {
-		return toString(str).slice(toOptionalNumber(start), toOptionalNumber(end))
+	trim: (ctx, v) => toString(ctx, v).trim(),
+	strlen: (ctx, v) => toString(ctx, v).length,
+	substr: (ctx, str, start, end) => {
+		return toString(ctx, str).slice(toOptionalNumber(ctx, start), toOptionalNumber(ctx, end))
 	},
-	split: (str, separator) => {
+	split: (ctx, str, separator) => {
 		if (separator === undefined) {
-			return [toString(str)]
+			return [toString(ctx, str)]
 		}
-		return toString(str).split(toString(separator))
+		const input = toString(ctx, str)
+		const sep = toString(ctx, separator)
+		// Charge before `split` allocates the parts
+		ctx.charge(sep === '' ? input.length : countOccurrences(input, sep) + 1)
+		return input.split(sep)
 	},
-	join: (arr = [], separator = ',') => {
-		return (Array.isArray(arr) ? arr.map(toString) : [toString(arr)]).join(toString(separator))
+	join: (ctx, arr = [], separator = ',') => {
+		const sep = toString(ctx, separator)
+		if (!Array.isArray(arr)) return toString(ctx, arr)
+		// The separator is copied between every pair
+		ctx.charge(arr.length + sep.length * Math.max(0, arr.length - 1))
+		return arr.map((v) => toString(ctx, v)).join(sep)
 	},
-	concat: (...strs) => ''.concat(...strs.map(toString)),
-	includes: (str, arg) => {
-		return toString(str).includes(toString(arg))
+	concat: (ctx, ...strs) => ''.concat(...strs.map((v) => toString(ctx, v))),
+	includes: (ctx, str, arg) => {
+		return toString(ctx, str).includes(toString(ctx, arg))
 	},
-	indexOf: (str, arg, offset) => {
-		return toString(str).indexOf(toString(arg), toOptionalNumber(offset))
+	indexOf: (ctx, str, arg, offset) => {
+		return toString(ctx, str).indexOf(toString(ctx, arg), toOptionalNumber(ctx, offset))
 	},
-	lastIndexOf: (str, arg, offset) => {
-		return toString(str).lastIndexOf(toString(arg), toOptionalNumber(offset))
+	lastIndexOf: (ctx, str, arg, offset) => {
+		return toString(ctx, str).lastIndexOf(toString(ctx, arg), toOptionalNumber(ctx, offset))
 	},
-	toUpperCase: (str) => {
-		return toString(str).toUpperCase()
+	toUpperCase: (ctx, str) => {
+		return toString(ctx, str).toUpperCase()
 	},
-	toLowerCase: (str) => {
-		return toString(str).toLowerCase()
+	toLowerCase: (ctx, str) => {
+		return toString(ctx, str).toLowerCase()
 	},
-	replaceAll: (str, find, replace) => {
-		return toString(str).replaceAll(toString(find), toString(replace))
+	replaceAll: (ctx, str, find, replace) => {
+		const input = toString(ctx, str)
+		const search = toString(ctx, find)
+		const replacement = toString(ctx, replace)
+		// Each occurrence costs a match, plus the text its replacement copies in
+		ctx.charge(countOccurrences(input, search) + replacementLength(input, search, replacement))
+		return input.replaceAll(search, replacement)
 	},
-	stringCompare: (a, b) => {
-		return toString(a).localeCompare(toString(b))
+	stringCompare: (ctx, a, b) => {
+		return toString(ctx, a).localeCompare(toString(ctx, b))
 	},
-	decode: (str, enc) => {
-		return Buffer.from(toString(str), toBufferEncoding(enc)).toString('latin1')
+	decode: (ctx, str, enc) => {
+		return Buffer.from(toString(ctx, str), toBufferEncoding(ctx, enc)).toString('latin1')
 	},
-	encode: (str, enc) => {
-		return Buffer.from(toString(str)).toString(toBufferEncoding(enc))
+	encode: (ctx, str, enc) => {
+		return Buffer.from(toString(ctx, str)).toString(toBufferEncoding(ctx, enc))
 	},
 
-	encodeURI: (str) => {
-		return applyUri(str, encodeURI)
+	encodeURI: (ctx, str) => {
+		return applyUri(ctx, str, encodeURI)
 	},
-	decodeURI: (str) => {
-		return applyUri(str, decodeURI)
+	decodeURI: (ctx, str) => {
+		return applyUri(ctx, str, decodeURI)
 	},
 
-	encodeURIComponent: (str) => {
-		return applyUri(str, encodeURIComponent)
+	encodeURIComponent: (ctx, str) => {
+		return applyUri(ctx, str, encodeURIComponent)
 	},
-	decodeURIComponent: (str) => {
-		return applyUri(str, decodeURIComponent)
+	decodeURIComponent: (ctx, str) => {
+		return applyUri(ctx, str, decodeURIComponent)
 	},
 
 	// Bool operations
-	bool: (v) => {
+	bool: (ctx, v) => {
+		chargeText(ctx, v)
 		if (typeof v === 'string') v = v.toLowerCase()
 		return !!v && v !== 'false' && v !== '0'
 	},
 
 	// Object/array operations
-	jsonpath: (obj, path) => {
+	jsonpath: (ctx, obj, path) => {
 		const shouldParseInput = typeof obj === 'string'
 		let json: any = obj
 		if (shouldParseInput) {
+			ctx.charge(Math.ceil(json.length / 3))
 			try {
 				json = JSON.parse(json)
 			} catch (_e) {
 				// Ignore
 			}
 		}
+		// A path like `$..*` visits every node
+		chargeWalk(ctx, json)
+		// Outside the try, so running out of budget is not mistaken for a malformed path
+		const pathText = toString(ctx, path)
 
 		let value: any
 		try {
 			value = JSONPath({
 				wrap: false,
-				path: toString(path),
+				path: pathText,
 				json,
 			})
 		} catch (_e) {
@@ -434,121 +521,167 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 
 		return value
 	},
-	jsonparse: (str) => {
+	jsonparse: (ctx, str) => {
+		const text = toString(ctx, str)
+		// Parsing costs mostly per character (~3 chars per element walked, measured), so charge that first
+		ctx.charge(Math.ceil(text.length / 3))
+		let value
 		try {
-			return JSON.parse(toString(str))
+			value = JSON.parse(text)
 		} catch (_e) {
 			return null
 		}
+		chargeWalk(ctx, value)
+		return value
 	},
-	jsonstringify: (obj) => {
+	jsonstringify: (ctx, obj) => {
+		chargeCopy(ctx, obj)
 		try {
 			return JSON.stringify(obj)
 		} catch (_e) {
 			return null
 		}
 	},
-	arrayIncludes: (arr, val) => {
+	arrayIncludes: (ctx, arr, val) => {
 		if (!Array.isArray(arr)) return false
+		ctx.charge(arr.length)
 		return arr.includes(val)
 	},
-	arrayIndexOf: (arr, val, offset) => {
+	arrayIndexOf: (ctx, arr, val, offset) => {
 		if (!Array.isArray(arr)) return -1
-		return arr.indexOf(val, toOptionalNumber(offset))
+		ctx.charge(arr.length)
+		return arr.indexOf(val, toOptionalNumber(ctx, offset))
 	},
-	arrayLastIndexOf: (arr, val, offset) => {
+	arrayLastIndexOf: (ctx, arr, val, offset) => {
 		if (!Array.isArray(arr)) return -1
-		return arr.lastIndexOf(val, toOptionalNumber(offset) ?? arr.length)
+		ctx.charge(arr.length)
+		return arr.lastIndexOf(val, toOptionalNumber(ctx, offset) ?? arr.length)
 	},
 
 	// Array iteration. Callbacks receive (value, index). When the callback is an expression-defined
 	// arrow function, each invocation is counted against the execution budget (closures self-meter),
 	// so a callback over a large array is bounded just like a loop.
 	// Named with `array`/`object` prefixes for consistency with arrayIncludes/arrayIndexOf/etc.
-	arrayMap: (arr, fn) => {
+	arrayMap: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return undefined
 		assertFunction(fn, 'arrayMap')
+		ctx.charge(arr.length)
 		return arr.map((value, index) => fn(value, index))
 	},
-	arrayFilter: (arr, fn) => {
+	arrayFilter: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return undefined
 		assertFunction(fn, 'arrayFilter')
+		ctx.charge(arr.length)
 		return arr.filter((value, index) => fn(value, index))
 	},
-	arrayReduce: (arr, fn, initial) => {
+	arrayReduce: (ctx, arr, fn, initial) => {
 		if (!Array.isArray(arr)) return undefined
 		assertFunction(fn, 'arrayReduce')
+		ctx.charge(arr.length)
 		return arr.reduce((accumulator, value, index) => fn(accumulator, value, index), initial)
 	},
-	arrayForEach: (arr, fn) => {
+	arrayForEach: (ctx, arr, fn) => {
 		if (Array.isArray(arr)) {
 			assertFunction(fn, 'arrayForEach')
+			ctx.charge(arr.length)
 			arr.forEach((value, index) => fn(value, index))
 		}
 		return undefined
 	},
-	arrayFind: (arr, fn) => {
+	arrayFind: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return undefined
 		assertFunction(fn, 'arrayFind')
+		ctx.charge(arr.length)
 		return arr.find((value, index) => fn(value, index))
 	},
-	arrayFindIndex: (arr, fn) => {
+	arrayFindIndex: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return -1
 		assertFunction(fn, 'arrayFindIndex')
+		ctx.charge(arr.length)
 		return arr.findIndex((value, index) => fn(value, index))
 	},
-	arraySome: (arr, fn) => {
+	arraySome: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return false
 		assertFunction(fn, 'arraySome')
+		ctx.charge(arr.length)
 		return arr.some((value, index) => fn(value, index))
 	},
-	arrayEvery: (arr, fn) => {
+	arrayEvery: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return false
 		assertFunction(fn, 'arrayEvery')
+		ctx.charge(arr.length)
 		return arr.every((value, index) => fn(value, index))
 	},
-	arraySort: (arr, fn) => {
+	arraySort: (ctx, arr, fn) => {
 		if (!Array.isArray(arr)) return undefined
-		const copy = [...arr]
+		ctx.charge(arr.length * Math.max(1, Math.ceil(Math.log2(arr.length))))
 		if (fn === undefined) {
 			// The default sort orders by string form; go through the safe coercion so one bad element
-			// cannot fail the whole sort
-			return copy.sort((a, b) => {
-				const aStr = toString(a)
-				const bStr = toString(b)
-				return aStr < bStr ? -1 : aStr > bStr ? 1 : 0
-			})
+			// cannot fail the whole sort. Each element is converted once, not on every comparison.
+			const keyed = arr.map((value) => ({ value, key: toString(ctx, value) }))
+			keyed.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+			return keyed.map((entry) => entry.value)
 		}
 		assertFunction(fn, 'arraySort')
-		return copy.sort((a, b) => toNumber(fn(a, b)))
+		return [...arr].sort((a, b) => toNumber(ctx, fn(a, b)))
 	},
-	arrayReverse: (arr) => (Array.isArray(arr) ? [...arr].reverse() : undefined),
-	arraySlice: (arr, start, end) =>
-		Array.isArray(arr) ? arr.slice(toOptionalNumber(start), toOptionalNumber(end)) : undefined,
-	arrayConcat: (...arrs) => ([] as any[]).concat(...arrs.map((arr) => (Array.isArray(arr) ? arr : [arr]))),
-	arrayFlat: (arr) => (Array.isArray(arr) ? arr.flat() : undefined),
-	objectKeys: (obj) => (obj && typeof obj === 'object' ? Object.keys(obj) : []),
-	objectValues: (obj) => (obj && typeof obj === 'object' ? Object.values(obj) : []),
+	arrayReverse: (ctx, arr) => {
+		if (!Array.isArray(arr)) return undefined
+		ctx.charge(arr.length)
+		return [...arr].reverse()
+	},
+	arraySlice: (ctx, arr, start, end) => {
+		if (!Array.isArray(arr)) return undefined
+		const result = arr.slice(toOptionalNumber(ctx, start), toOptionalNumber(ctx, end))
+		ctx.charge(result.length)
+		return result
+	},
+	arrayConcat: (ctx, ...arrs) => {
+		let total = 0
+		for (const arr of arrs) total += Array.isArray(arr) ? arr.length : 1
+		ctx.charge(total)
+		return ([] as any[]).concat(...arrs.map((arr) => (Array.isArray(arr) ? arr : [arr])))
+	},
+	arrayFlat: (ctx, arr) => {
+		if (!Array.isArray(arr)) return undefined
+		// Every outer slot is visited, even one holding an empty array, plus every element copied out
+		let total = arr.length
+		for (const item of arr) total += Array.isArray(item) ? item.length : 1
+		ctx.charge(total)
+		return arr.flat()
+	},
+	objectKeys: (ctx, obj) => {
+		if (!obj || typeof obj !== 'object') return []
+		const keys = Object.keys(obj)
+		ctx.charge(keys.length)
+		return keys
+	},
+	objectValues: (ctx, obj) => {
+		if (!obj || typeof obj !== 'object') return []
+		const values = Object.values(obj)
+		ctx.charge(values.length)
+		return values
+	},
 
 	// Time operations
-	unixNow: () => Date.now(),
-	timestampToSeconds: (str) => {
-		const match = toString(str).match(/^(\d+):(\d+):(\d+)$/i)
+	unixNow: (_ctx) => Date.now(),
+	timestampToSeconds: (ctx, str) => {
+		const match = toString(ctx, str).match(/^(\d+):(\d+):(\d+)$/i)
 		if (match) {
 			return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
 		} else {
 			return 0
 		}
 	},
-	secondsToTimestamp: (v, type) => {
-		return msToStamp(toNumber(v) * 1000, toStampFormat(type, 'nHH:mm:ss'))
+	secondsToTimestamp: (ctx, v, type) => {
+		return msToStamp(toNumber(ctx, v) * 1000, toStampFormat(ctx, type, 'nHH:mm:ss'))
 	},
-	msToTimestamp: (v, type) => {
-		return msToStamp(toNumber(v), toStampFormat(type, 'nmm:ss.S'))
+	msToTimestamp: (ctx, v, type) => {
+		return msToStamp(toNumber(ctx, v), toStampFormat(ctx, type, 'nmm:ss.S'))
 	},
-	timeOffset: (time, offset, hr12 = false) => {
+	timeOffset: (ctx, time, offset, hr12 = false) => {
 		// Anything that isn't a time-of-day has nothing to shift
-		const base = parseTimeOfDay(time)
+		const base = parseTimeOfDay(ctx, time)
 		if (!base) return ''
 
 		const date = new Date()
@@ -559,6 +692,7 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 		let offsetSeconds = 0
 
 		if (typeof offset === 'string') {
+			chargeText(ctx, offset)
 			let diff = offset
 			const negative = diff.startsWith('-')
 
@@ -582,7 +716,7 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 			}
 		} else {
 			// A missing or non-numeric offset is no offset, rather than an invalid date
-			const hours = toNumber(offset)
+			const hours = toNumber(ctx, offset)
 			offsetHours = Number.isFinite(hours) ? hours : 0
 		}
 
@@ -599,9 +733,9 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 		// `HH:mm` in, `HH:mm` out
 		return base.hasSeconds ? `${displayHours}:${displayMinutes}:${displaySeconds}` : `${displayHours}:${displayMinutes}`
 	},
-	timeDiff: (from, to) => {
-		const fromTime = toInstant(from)
-		const toTime = toInstant(to)
+	timeDiff: (ctx, from, to) => {
+		const fromTime = toInstant(ctx, from)
+		const toTime = toInstant(ctx, to)
 		if (fromTime === null || toTime === null) return 'ERR'
 
 		const diff = toTime - fromTime
@@ -611,8 +745,8 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 	},
 
 	// Date operations (timezone-independent: operates on the absolute instant)
-	parseDate: (v) => {
-		const d = toDate(v)
+	parseDate: (ctx, v) => {
+		const d = toDate(ctx, v)
 		return d ? d.getTime() : null
 	},
 
@@ -633,8 +767,11 @@ const STATIC_FUNCTIONS: Record<string, (...args: unknown[]) => any> = {
 function buildDateFunctions(
 	getDefaultTimezone: () => string | undefined,
 	getDefaultLocale: () => string | undefined
-): Record<string, (...args: unknown[]) => any> {
-	const resolveTz = (tz: any): string | undefined => (typeof tz === 'string' && tz ? tz : getDefaultTimezone())
+): Record<string, BuiltinFunction> {
+	const resolveTz = (ctx: ExpressionContext, tz: any): string | undefined => {
+		chargeText(ctx, tz)
+		return typeof tz === 'string' && tz ? tz : getDefaultTimezone()
+	}
 
 	// Add whole calendar units (day/month/year) to `d` as observed in the factory timezone, holding
 	// the wall-clock time-of-day constant across DST transitions. Computing this with process-local
@@ -659,26 +796,26 @@ function buildDateFunctions(
 	}
 
 	return {
-		dateYear: (v, tz) => getDatePart(v, resolveTz(tz), 'year'),
-		dateMonth: (v, tz) => getDatePart(v, resolveTz(tz), 'month'),
-		dateDay: (v, tz) => getDatePart(v, resolveTz(tz), 'day'),
-		dateHour: (v, tz) => getDatePart(v, resolveTz(tz), 'hour'),
-		dateMinute: (v, tz) => getDatePart(v, resolveTz(tz), 'minute'),
-		dateSecond: (v, tz) => getDatePart(v, resolveTz(tz), 'second'),
-		dateWeekday: (v, tz) => getDatePart(v, resolveTz(tz), 'weekday'),
-		dateFormat: (v, fmt, tz, locale) => {
-			const d = toDate(v)
+		dateYear: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'year'),
+		dateMonth: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'month'),
+		dateDay: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'day'),
+		dateHour: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'hour'),
+		dateMinute: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'minute'),
+		dateSecond: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'second'),
+		dateWeekday: (ctx, v, tz) => getDatePart(ctx, v, resolveTz(ctx, tz), 'weekday'),
+		dateFormat: (ctx, v, fmt, tz, locale) => {
+			const d = toDate(ctx, v)
 			if (!d) {
 				return ''
 			}
 
-			const format = fmt ? toString(fmt) : 'YYYY-MM-DDTHH:mm:ss'
+			const format = fmt ? toString(ctx, fmt) : 'YYYY-MM-DDTHH:mm:ss'
 			const formatLower = format.toLowerCase()
 			if (formatLower === 'iso' || formatLower === 'iso8601') {
 				return d.toISOString()
 			}
 
-			const parts = getZonedDateParts(d, resolveTz(tz))
+			const parts = getZonedDateParts(d, resolveTz(ctx, tz))
 			if (!parts) {
 				return ''
 			}
@@ -687,7 +824,7 @@ function buildDateFunctions(
 
 			// Localized month/weekday names. `locale` is optional; when omitted the runtime's default
 			// locale is used, matching the `internal:date_weekday` variable's `toLocaleString` behaviour.
-			const names = getLocaleDateNames(resolveLocale(locale) ?? resolveDefaultLocale(getDefaultLocale()))
+			const names = getLocaleDateNames(resolveLocale(ctx, locale) ?? resolveDefaultLocale(getDefaultLocale()))
 
 			// dayjs-compatible format tokens, sorted longest-first for greedy matching
 			const tokens: Record<string, string> = {
@@ -736,18 +873,18 @@ function buildDateFunctions(
 
 			return result
 		},
-		dateAdd: (v, amount, unit) => {
-			const d = toDate(v)
+		dateAdd: (ctx, v, amount, unit) => {
+			const d = toDate(ctx, v)
 			if (!d) {
 				return null
 			}
 
-			const by = toNumber(amount)
+			const by = toNumber(ctx, amount)
 			if (!Number.isFinite(by)) {
 				return null
 			}
 
-			const field = toString(unit).toLowerCase()
+			const field = toString(ctx, unit).toLowerCase()
 
 			// Time units are fixed durations, so adding them is plain instant arithmetic (and inherently
 			// timezone-independent). Calendar units (day and larger) instead hold the wall-clock
@@ -808,16 +945,14 @@ export const BLINK_DEFAULT_DUTY_CYCLE = 0.5
  * every host sees the same canonical numbers - `blink('1000')` and `blink(1000)` are the same blink,
  * which also matters where the host derives a key or a dependency from them.
  */
-export function buildBlinkFunction(
-	isOn: (intervalMs: number, dutyCycle: number) => boolean
-): (interval: any, dutyCycle?: any) => 0 | 1 {
-	return (interval, dutyCycle) => {
+export function buildBlinkFunction(isOn: (intervalMs: number, dutyCycle: number) => boolean): BuiltinFunction {
+	return (ctx, interval, dutyCycle): 0 | 1 => {
 		// Clamp before checking, as in `oscillate`: `Math.max(100, NaN)` is NaN, so a non-numeric interval
 		// reads as off rather than silently becoming the minimum interval.
-		const intervalMs = Math.max(MIN_CLOCK_PERIOD_MS, toNumber(interval))
+		const intervalMs = Math.max(MIN_CLOCK_PERIOD_MS, toNumber(ctx, interval))
 		if (isNaN(intervalMs)) return 0
 
-		const rawDutyCycle = toNumber(dutyCycle)
+		const rawDutyCycle = toNumber(ctx, dutyCycle)
 		const clampedDutyCycle = isNaN(rawDutyCycle) ? BLINK_DEFAULT_DUTY_CYCLE : Math.min(Math.max(rawDutyCycle, 0), 1)
 
 		return isOn(intervalMs, clampedDutyCycle) ? 1 : 0
@@ -853,22 +988,23 @@ export interface OscillateClock {
  *
  * Rebuilt per evaluation so the clock stays current, in the same way as the date functions.
  */
-export function buildOscillateFunction(clock: OscillateClock): (period: any, waveform?: any, phase?: any) => number {
-	const granularityMs = Math.max(0, toNumber(clock.granularityMs) || 0)
+export function buildOscillateFunction(clock: OscillateClock): BuiltinFunction {
+	const granularityMs = Math.max(0, toNumber(UNLIMITED_CONTEXT, clock.granularityMs) || 0)
 	const minPeriodMs = Math.max(MIN_CLOCK_PERIOD_MS, granularityMs)
 
-	return (period, waveform, phase) => {
+	return (ctx, period, waveform, phase): number => {
 		// Note: clamp first, then check. `Math.max(100, NaN)` is NaN, so a non-numeric period yields 0
 		// rather than silently becoming the minimum period.
-		const periodMs = Math.max(minPeriodMs, toNumber(period))
+		const periodMs = Math.max(minPeriodMs, toNumber(ctx, period))
 		if (isNaN(periodMs)) return 0
 
-		const phaseOffset = toNumber(phase)
+		const phaseOffset = toNumber(ctx, phase)
 		const raw = clock.getCycleFraction(periodMs) + (isNaN(phaseOffset) ? 0 : phaseOffset)
 
 		// Wrap into 0-1, tolerating both out-of-range clocks and negative phase offsets
 		const t = ((raw % 1) + 1) % 1
 
+		chargeText(ctx, waveform)
 		switch (typeof waveform === 'string' ? waveform.toLowerCase() : 'sine') {
 			case 'sine':
 				// Shifted a quarter turn so the cycle starts at 0, peaks at 1 halfway, and returns to 0
@@ -907,7 +1043,7 @@ export function buildOscillateFunction(clock: OscillateClock): (period: any, wav
 export function createExpressionFunctions(
 	defaultTimezone: string | (() => string | undefined) | undefined,
 	defaultLocale?: string | (() => string | undefined)
-): Record<string, (...args: any[]) => any> {
+): Record<string, BuiltinFunction> {
 	const getDefaultTimezone =
 		typeof defaultTimezone === 'function' ? defaultTimezone : () => defaultTimezone || undefined
 	const getDefaultLocale = typeof defaultLocale === 'function' ? defaultLocale : () => defaultLocale || undefined
