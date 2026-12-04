@@ -402,6 +402,47 @@ describe('spread elements are charged against the operation budget', () => {
 		}
 	})
 
+	it('replaceAll charges for the text its $ substitutions copy in, before replacing', () => {
+		// Each match inserts the text before it, so 20,000 matches would build ~200M characters
+		const start = Date.now()
+		expect(() => run(`let s = '${'a'.repeat(20000)}'; let r = replaceAll(s, 'a', '$\`'); 0`)).toThrow(OPS)
+		expect(Date.now() - start).toBeLessThan(1000)
+
+		// The substitutions themselves still work
+		expect(run("replaceAll('aXb', 'X', '[$$]')")).toBe('a[$]b')
+		expect(run("replaceAll('aXb', 'X', '[$&]')")).toBe('a[X]b')
+		expect(run("replaceAll('aXb', 'X', '[$`]')")).toBe('a[a]b')
+		expect(run("replaceAll('aXb', 'X', \"[$']\")")).toBe('a[b]b')
+		expect(run("replaceAll('aXb', 'X', '[$1]')")).toBe('a[$1]b')
+	})
+
+	it('copying an object charges for its property names', () => {
+		const start = Date.now()
+		expect(() =>
+			run(
+				`let k = 'a'; for (let i = 0; i < 20; i++) { k = concat(k, k) }; let o = {}; o[k] = 0; for (let i = 0; i < 300; i++) { jsonstringify(o) }; 0`
+			)
+		).toThrow(OPS)
+		expect(Date.now() - start).toBeLessThan(1000)
+		expect(() => runWithOptions(`let r = jsonstringify({ ${'k'.repeat(200)}: 0 }); 0`, { maxOperations: 1 })).toThrow(
+			OPS
+		)
+	})
+
+	it('arrayFlat charges for every outer slot, even when they hold empty arrays', () => {
+		const start = Date.now()
+		expect(() =>
+			run(
+				`let a = [[]]; for (let i = 0; i < 17; i++) { a = [...a, ...a] }; for (let i = 0; i < 9000; i++) { arrayFlat(a) }; 0`
+			)
+		).toThrow(OPS)
+		expect(Date.now() - start).toBeLessThan(1000)
+	})
+
+	it('jsonpath does not mistake running out of budget for a malformed path', () => {
+		expect(() => runWithOptions(`jsonpath({}, '${'a'.repeat(100)}'); 0`, { maxOperations: 0 })).toThrow(OPS)
+	})
+
 	it('iterating or spreading a string is charged before the characters are copied', () => {
 		expect(() => runWithOptions(`for (const c of '${'x'.repeat(200)}') { break }; 0`, { maxOperations: 1 })).toThrow(
 			OPS

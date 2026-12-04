@@ -88,6 +88,40 @@ function countOccurrences(str: string, search: string): number {
 	return count
 }
 
+/**
+ * Characters `str.replaceAll(search, replacement)` copies in for its replacements. With a string pattern,
+ * `$$` inserts `$`, `$&` the match, `` $` `` the text before the match and `$'` the text after it; anything
+ * else is literal. Counted before replacing, since `` $` `` and `$'` can make the result quadratic in size.
+ */
+function replacementLength(str: string, search: string, replacement: string): number {
+	let literal = 0
+	let matchCopies = 0
+	let prefixCopies = 0
+	let suffixCopies = 0
+	for (let i = 0; i < replacement.length; i++) {
+		const next = replacement[i] === '$' ? replacement[i + 1] : undefined
+		if (next === '$') literal++
+		else if (next === '&') matchCopies++
+		else if (next === '`') prefixCopies++
+		else if (next === "'") suffixCopies++
+		else {
+			literal++
+			continue
+		}
+		i++
+	}
+
+	let total = 0
+	const step = search.length || 1
+	for (let i = str.indexOf(search); i !== -1 && i <= str.length; i = str.indexOf(search, i + step)) {
+		total += literal + matchCopies * search.length
+		total += prefixCopies * i + suffixCopies * (str.length - i - search.length)
+		// An empty search also matches at the very end, which indexOf with a start past the end never reports
+		if (search === '' && i === str.length) break
+	}
+	return total
+}
+
 interface TimeOfDay {
 	hours: number
 	minutes: number
@@ -413,8 +447,8 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 		const input = toString(ctx, str)
 		const search = toString(ctx, find)
 		const replacement = toString(ctx, replace)
-		// Each occurrence costs a match, plus the replacement it copies in
-		ctx.charge(countOccurrences(input, search) * (1 + replacement.length))
+		// Each occurrence costs a match, plus the text its replacement copies in
+		ctx.charge(countOccurrences(input, search) + replacementLength(input, search, replacement))
 		return input.replaceAll(search, replacement)
 	},
 	stringCompare: (ctx, a, b) => {
@@ -462,12 +496,14 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 		}
 		// A path like `$..*` visits every node
 		chargeWalk(ctx, json)
+		// Outside the try, so running out of budget is not mistaken for a malformed path
+		const pathText = toString(ctx, path)
 
 		let value: any
 		try {
 			value = JSONPath({
 				wrap: false,
-				path: toString(ctx, path),
+				path: pathText,
 				json,
 			})
 		} catch (_e) {
@@ -608,7 +644,8 @@ const STATIC_FUNCTIONS: Record<string, BuiltinFunction> = {
 	},
 	arrayFlat: (ctx, arr) => {
 		if (!Array.isArray(arr)) return undefined
-		let total = 0
+		// Every outer slot is visited, even one holding an empty array, plus every element copied out
+		let total = arr.length
 		for (const item of arr) total += Array.isArray(item) ? item.length : 1
 		ctx.charge(total)
 		return arr.flat()

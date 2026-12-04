@@ -42,7 +42,10 @@ export function chargeWalk(ctx: ExpressionContext, value: unknown, target?: obje
 	return walk(ctx, value, target, false)
 }
 
-/** As `chargeWalk`, plus the length of every string reached: the cost of cloning or serialising `value`. */
+/**
+ * As `chargeWalk`, plus the length of every string reached, property names included: the cost of cloning
+ * or serialising `value`.
+ */
 export function chargeCopy(ctx: ExpressionContext, value: unknown): void {
 	walk(ctx, value, undefined, true)
 }
@@ -57,6 +60,8 @@ function walk(ctx: ExpressionContext, value: unknown, target: object | undefined
 		if (node === target) return true
 		const children: unknown[] = Array.isArray(node) ? node : Object.values(node)
 		ctx.charge(children.length)
+		// A copy writes out every property name too, however long
+		if (text && !Array.isArray(node)) for (const key of Object.keys(node)) ctx.charge(key.length)
 		for (const child of children) {
 			if (child !== null && typeof child === 'object') stack.push(child)
 			else if (text) chargeText(ctx, child)
