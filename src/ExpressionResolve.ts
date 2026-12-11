@@ -42,8 +42,9 @@ export interface ResolveExpressionOptions {
 	/**
 	 * Function to parse and interpolate variables in a string
 	 * eg: `$(ab:cd) = $(ab:cd)` => `1 = 1`
+	 * `undefinedValue` is the optional second argument from the expression, to substitute for unknown variables
 	 */
-	parseVariables: ((input: string) => string) | null
+	parseVariables: ((input: string, undefinedValue?: string) => string) | null
 
 	/**
 	 * Implements `blink()`: return whether the blink is currently in its "on" state. Both arguments are
@@ -213,9 +214,9 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				return cloneVariable(options.getVariableValue(variableIdOrLabel, name))
 			},
 			parseVariables: parseVariablesOption
-				? (ctx: ExpressionContext, input: string) => {
+				? (ctx: ExpressionContext, input: string, undefinedValue?: string) => {
 						chargeCoercion(ctx, input)
-						return parseVariablesOption(input)
+						return parseVariablesOption(input, undefinedValue)
 					}
 				: generateUnsupportedFallback('parseVariables'),
 			blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),

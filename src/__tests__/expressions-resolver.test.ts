@@ -294,6 +294,25 @@ describe('resolver', function () {
 			expect(calls).toEqual(['$(ab:cd) = $(ab:cd)'])
 		})
 
+		it('passes the undefinedValue argument through', function () {
+			const calls: Array<[string, string | undefined]> = []
+			const parseVariables = (input: string, undefinedValue?: string): string => {
+				calls.push([input, undefinedValue])
+				return input.replaceAll('$(ab:missing)', undefinedValue ?? '$NA')
+			}
+			const options = {
+				unknownVariableValue: '$NA',
+				getVariableValue: defaultGetValue,
+				parseVariables,
+			}
+			expect(ResolveExpression(parse('parseVariables("$(ab:missing)", "N/A")'), options)).toBe('N/A')
+			expect(ResolveExpression(parse('parseVariables("$(ab:missing)")'), options)).toBe('$NA')
+			expect(calls).toEqual([
+				['$(ab:missing)', 'N/A'],
+				['$(ab:missing)', undefined],
+			])
+		})
+
 		it('throws when parseVariables is not provided', function () {
 			const fn = () =>
 				ResolveExpression(parse('parseVariables("x")'), {
