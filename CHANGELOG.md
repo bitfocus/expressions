@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/bitfocus/expressions/compare/v1.2.0...v1.2.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* pass parseVariables undefinedValue argument through to the host ([33e1ad1](https://github.com/bitfocus/expressions/commit/33e1ad1c680c40b221b2b56287e651aacefbb9d2))
+
 ## [1.2.0](https://github.com/bitfocus/expressions/compare/v1.1.3...v1.2.0) (2026-12-04)
 
 
