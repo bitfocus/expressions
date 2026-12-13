@@ -106,7 +106,9 @@ describe('expression validation (subset by rejection)', () => {
 			// disallowed operators
 			['typeof 5', /Unsupported unary operator "typeof"/],
 			['void 0', /Unsupported unary operator "void"/],
-			['delete a.b', /Unsupported unary operator "delete"/],
+			['delete a', /Only object properties can be deleted/],
+			['delete 1', /Only object properties can be deleted/],
+			['delete fn()', /Only object properties can be deleted/],
 			['5 >>> 1', /Unsupported binary operator ">>>"/],
 			['1 in {}', /Unsupported binary operator "in"/],
 			['a instanceof b', /Unsupported binary operator "instanceof"/],
