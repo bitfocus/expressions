@@ -110,7 +110,7 @@ describe('expression validation (subset by rejection)', () => {
 			['delete 1', /Only object properties can be deleted/],
 			['delete fn()', /Only object properties can be deleted/],
 			['5 >>> 1', /Unsupported binary operator ">>>"/],
-			['1 in {}', /Unsupported binary operator "in"/],
+			['for (const k in {}) {}', /Unsupported syntax "ForInStatement"/],
 			['a instanceof b', /Unsupported binary operator "instanceof"/],
 			['a >>>= 1', /Unsupported assignment operator ">>>="/],
 

@@ -69,6 +69,7 @@ const ALLOWED_BINARY_OPERATORS = new Set([
 	'!==',
 	'&',
 	'|',
+	'in',
 ])
 const ALLOWED_LOGICAL_OPERATORS = new Set(['||', '&&', '??'])
 const ALLOWED_ASSIGNMENT_OPERATORS = new Set([
@@ -154,7 +155,7 @@ function checkNode(node: any): void {
 			break
 
 		case 'BinaryExpression':
-			// Catches `>>>`, `in`, `instanceof`
+			// Catches `>>>`, `instanceof`
 			if (!ALLOWED_BINARY_OPERATORS.has(node.operator)) fail(`Unsupported binary operator "${node.operator}"`, node)
 			break
 

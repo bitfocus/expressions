@@ -458,6 +458,11 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'BinaryExpression': {
 				const left = evalNode(node.left, env)
 				const right = evalNode(node.right, env)
+				if (node.operator === 'in') {
+					// Only the key is coerced; the object is looked into, not converted
+					chargeCoercion(ctx, left)
+					return hasVisibleMember(right, String(left))
+				}
 				if (node.operator !== '===' && node.operator !== '!==') {
 					chargeCoercion(ctx, left)
 					chargeCoercion(ctx, right)
@@ -770,6 +775,18 @@ function assertAssignableMember(object: any, property: any, action: string): voi
 		if (Number(property) > object.length)
 			throw new Error(`${action} "${property}" beyond the end of the array is not allowed`)
 	}
+}
+
+/**
+ * Implement `key in object`: whether `object` has `key` as a property the dialect can read - an own,
+ * enumerable key of an object or a valid array index. Unlike JS, inherited/built-in members such as
+ * `length` or `toString` do not count (member reads cannot see them either), and a non-object is `false`
+ * rather than an error.
+ */
+function hasVisibleMember(object: any, key: string): boolean {
+	if (object === null || typeof object !== 'object') return false
+	if (BANNED_PROPS.has(key)) return false
+	return Object.prototype.propertyIsEnumerable.call(object, key)
 }
 
 /**
