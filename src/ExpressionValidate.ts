@@ -48,7 +48,7 @@ const ALLOWED_NODE_TYPES = new Set<string>([
 	'UpdateExpression',
 ])
 
-const ALLOWED_UNARY_OPERATORS = new Set(['-', '+', '!', '~'])
+const ALLOWED_UNARY_OPERATORS = new Set(['-', '+', '!', '~', 'delete'])
 const ALLOWED_BINARY_OPERATORS = new Set([
 	'+',
 	'-',
@@ -69,6 +69,7 @@ const ALLOWED_BINARY_OPERATORS = new Set([
 	'!==',
 	'&',
 	'|',
+	'in',
 ])
 const ALLOWED_LOGICAL_OPERATORS = new Set(['||', '&&', '??'])
 const ALLOWED_ASSIGNMENT_OPERATORS = new Set([
@@ -146,10 +147,15 @@ function checkNode(node: any): void {
 
 		case 'UnaryExpression':
 			if (!ALLOWED_UNARY_OPERATORS.has(node.operator)) fail(`Unsupported unary operator "${node.operator}"`, node)
+			if (node.operator === 'delete') {
+				// Only properties can be deleted (`delete o.a`, `delete o?.[k]`), not variables or values
+				const target = node.argument?.type === 'ChainExpression' ? node.argument.expression : node.argument
+				if (target?.type !== 'MemberExpression') fail('Only object properties can be deleted', node.argument ?? node)
+			}
 			break
 
 		case 'BinaryExpression':
-			// Catches `>>>`, `in`, `instanceof`
+			// Catches `>>>`, `instanceof`
 			if (!ALLOWED_BINARY_OPERATORS.has(node.operator)) fail(`Unsupported binary operator "${node.operator}"`, node)
 			break
 

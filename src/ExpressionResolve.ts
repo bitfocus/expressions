@@ -421,6 +421,23 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'UnaryExpression': {
 				if (!node.prefix) throw new Error('Unexpected Unary non-prefix')
 
+				if (node.operator === 'delete') {
+					// Operates on the property reference, not its value, so the argument is not evaluated as a read
+					const target = node.argument.type === 'ChainExpression' ? node.argument.expression : node.argument
+					if (target.type !== 'MemberExpression') throw new Error('Only object properties can be deleted')
+
+					const object = evalNode(target.object, env)
+					const property = resolveMemberProperty(target, env)
+					// Lenient like member reads: `delete a.b.c` with a missing `a.b` (or an optional chain that
+					// short-circuited) has nothing to delete, which JS reports as `true`
+					if (object == null) return true
+					assertDeletableMember(object, property)
+
+					// Only own, enumerable (data) properties are visible to the dialect, so only those can be removed
+					if (Object.prototype.propertyIsEnumerable.call(object, property)) delete object[property]
+					return true
+				}
+
 				const arg = evalNode(node.argument, env)
 				if (node.operator !== '!') chargeCoercion(ctx, arg)
 
@@ -441,6 +458,11 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 			case 'BinaryExpression': {
 				const left = evalNode(node.left, env)
 				const right = evalNode(node.right, env)
+				if (node.operator === 'in') {
+					// Only the key is coerced; the object is looked into, not converted
+					chargeCoercion(ctx, left)
+					return hasVisibleMember(right, String(left))
+				}
 				if (node.operator !== '===' && node.operator !== '!==') {
 					chargeCoercion(ctx, left)
 					chargeCoercion(ctx, right)
@@ -753,6 +775,29 @@ function assertAssignableMember(object: any, property: any, action: string): voi
 		if (Number(property) > object.length)
 			throw new Error(`${action} "${property}" beyond the end of the array is not allowed`)
 	}
+}
+
+/**
+ * Implement `key in object`: whether `object` has `key` as a property the dialect can read - an own,
+ * enumerable key of an object or a valid array index. Unlike JS, inherited/built-in members such as
+ * `length` or `toString` do not count (member reads cannot see them either), and a non-object is `false`
+ * rather than an error.
+ */
+function hasVisibleMember(object: any, key: string): boolean {
+	if (object === null || typeof object !== 'object') return false
+	if (BANNED_PROPS.has(key)) return false
+	return Object.prototype.propertyIsEnumerable.call(object, key)
+}
+
+/**
+ * Guard a property deletion (`delete obj.x`): only object keys can be removed. Arrays are rejected as
+ * deleting an index would leave a gap, which member writes are careful never to create.
+ */
+function assertDeletableMember(object: any, property: any): void {
+	if (BANNED_PROPS.has(String(property))) throw new Error(`Deletion of property "${property}" is not allowed`)
+	if (Array.isArray(object))
+		throw new Error('Deleting from an array is not allowed (use arrayFilter or arraySlice to remove items)')
+	if (typeof object !== 'object') throw new Error(`Cannot delete property "${property}" of a ${typeof object}`)
 }
 
 /**
