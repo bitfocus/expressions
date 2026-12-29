@@ -204,10 +204,10 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 
 	// Null-prototype map so that only the provided builtins are callable - a call like `constructor()`
 	// or `toString()` must not resolve to an inherited Object.prototype method.
-	const functions: Record<string, BuiltinFunction> = Object.assign(
-		Object.create(null),
-		createExpressionFunctions(options.defaultTimezone),
-		{
+	// Built on the first builtin call, as it costs far more than evaluating a typical small expression.
+	let functions: Record<string, BuiltinFunction> | undefined
+	const getFunctions = (): Record<string, BuiltinFunction> =>
+		(functions ??= Object.assign(createExpressionFunctions(options.defaultTimezone), {
 			// Cloned like `$(...)`, so an expression can't mutate the host's stored value. Charge for walking
 			// it first, so repeatedly fetching a large host value in a loop can't clone unbounded data free.
 			getVariable: (ctx: ExpressionContext, variableIdOrLabel: string, name?: string) => {
@@ -221,8 +221,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 				: generateUnsupportedFallback('parseVariables'),
 			blink: blinkOption ? buildBlinkFunction(blinkOption) : generateUnsupportedFallback('blink'),
 			oscillate: oscillateOption ? buildOscillateFunction(oscillateOption) : generateUnsupportedFallback('oscillate'),
-		} satisfies Record<string, BuiltinFunction>
-	)
+		} satisfies Record<string, BuiltinFunction>))
 
 	// Host values are cloned so an expression can't mutate them. Charge for the copy first, so fetching a
 	// large value in a loop isn't free. Primitives are immutable, so are returned as-is.
@@ -525,7 +524,7 @@ export function ResolveExpression(node: SomeExpressionNode, options: ResolveExpr
 
 				// A user-defined function (arrow) bound in scope takes precedence over a builtin
 				const scoped = env.has(name) ? env.get(name) : undefined
-				const fn = typeof scoped === 'function' ? scoped : functions[name]
+				const fn = typeof scoped === 'function' ? scoped : getFunctions()[name]
 				if (typeof fn !== 'function') throw new Error(`Unsupported function "${name}"`)
 				// Builtins take the context first and charge for their own work; closures meter themselves
 				return fn === scoped ? fn(...args) : fn(ctx, ...args)
